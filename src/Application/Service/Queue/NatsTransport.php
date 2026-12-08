@@ -10,6 +10,7 @@ use Semitexa\Core\Queue\DelayedQueueTransportInterface;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
 use Semitexa\Ledger\Application\Service\Nats\PulledMessage;
 use Semitexa\Ledger\Application\Service\Nats\StreamMaxAge;
+use Semitexa\Orm\Application\Service\Queue\LeaseRenewal;
 
 /**
  * NATS JetStream implementation of the existing QueueTransportInterface.
@@ -58,6 +59,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     /**
      * @param string|null $stream        NATS_QUEUE_STREAM when null
      * @param string|null $subjectPrefix NATS_QUEUE_SUBJECT_PREFIX when null
+     * @param float $ackWaitSeconds      the consumer's ack wait; a running job renews it every third of it
      */
     public function __construct(
         private readonly ClusterRegistry $clusters,
@@ -65,6 +67,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         private readonly int $walkLimit = self::WALK_LIMIT,
         ?string $stream = null,
         ?string $subjectPrefix = null,
+        private readonly float $ackWaitSeconds = self::ACK_WAIT,
     ) {
         $this->stream = self::streamName($stream ?? Environment::getEnvValue('NATS_QUEUE_STREAM'));
         $this->subjectPrefix = self::subjectPrefix($subjectPrefix ?? Environment::getEnvValue('NATS_QUEUE_SUBJECT_PREFIX'));
@@ -173,7 +176,8 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
      * after the callback returned. A callback that throws gets it back after
      * the retry delay; a worker that dies mid-job gets it back after ACK_WAIT; one
      * that keeps failing stops being delivered after MAX_DELIVER. Messages
-     * used to be acked on receipt, so a crash lost the job.
+     * used to be acked on receipt, so a crash lost the job. A job that runs
+     * longer than ACK_WAIT keeps its delivery: {@see runRenewed()}.
      *
      * @param callable(string):void $callback
      */
@@ -233,38 +237,97 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
                 continue;
             }
 
-            try {
-                $callback($msg->body);
-            } catch (\Throwable $e) {
-                $context = [
-                    'queue'    => $queueName,
-                    'attempt'  => $msg->deliveryCount,
-                    'error'    => $e->getMessage(),
-                    'class'    => get_class($e),
-                    'trace'    => $e->getTraceAsString(),
-                ];
-                if ($msg->deliveryCount >= self::MAX_DELIVER) {
-                    // JetStream will not deliver it again. The stream still
-                    // holds it (for NATS_QUEUE_MAX_AGE_DAYS): this says where,
-                    // `nats stream get QUEUE <seq>`. Not the body itself, which
-                    // can carry what a log must not (a reset link, an address).
-                    // Nor a plain hash of it: a predictable body (an address)
-                    // is found again by hashing guesses.
-                    $context['stream_sequence'] = $msg->streamSequence;
-                    $context['body_bytes'] = strlen($msg->body);
-                    StaticLoggerBridge::error('queue', sprintf('NATS queue job dropped after %d attempts', self::MAX_DELIVER), $context);
-                } else {
-                    StaticLoggerBridge::error('queue', 'NATS queue job failed, will be redelivered', $context);
-                }
-                $delay = $this->retryDelaySeconds;
-                $this->settle(static fn () => $msg->nak($delay), 'nak', $queueName);
-                continue;
-            }
-
-            $this->settle(static fn () => $msg->ack(), 'ack', $queueName);
+            $this->handle($msg, $callback, $queueName);
         }
 
         return count($messages);
+    }
+
+    /**
+     * One due message: the callback, then its ack, or the nak that asks for it again.
+     *
+     * @param callable(string):void $callback
+     */
+    private function handle(PulledMessage $msg, callable $callback, string $queueName): void
+    {
+        try {
+            $this->runRenewed($msg, $callback);
+        } catch (\Throwable $e) {
+            $context = [
+                'queue'    => $queueName,
+                'attempt'  => $msg->deliveryCount,
+                'error'    => $e->getMessage(),
+                'class'    => get_class($e),
+                'trace'    => $e->getTraceAsString(),
+            ];
+            if ($msg->deliveryCount >= self::MAX_DELIVER) {
+                // JetStream will not deliver it again. The stream still
+                // holds it (for NATS_QUEUE_MAX_AGE_DAYS): this says where,
+                // `nats stream get QUEUE <seq>`. Not the body itself, which
+                // can carry what a log must not (a reset link, an address).
+                // Nor a plain hash of it: a predictable body (an address)
+                // is found again by hashing guesses.
+                $context['stream_sequence'] = $msg->streamSequence;
+                $context['body_bytes'] = strlen($msg->body);
+                StaticLoggerBridge::error('queue', sprintf('NATS queue job dropped after %d attempts', self::MAX_DELIVER), $context);
+            } else {
+                StaticLoggerBridge::error('queue', 'NATS queue job failed, will be redelivered', $context);
+            }
+            $delay = $this->retryDelaySeconds;
+            $this->settle(static fn () => $msg->nak($delay), 'nak', $queueName);
+            return;
+        }
+
+        $this->settle(static fn () => $msg->ack(), 'ack', $queueName);
+    }
+
+    /**
+     * Run the callback, telling JetStream every third of the ack wait that
+     * the message is still in progress. Nothing did: a job longer than the ack
+     * wait was delivered again while it ran, and ran twice.
+     *
+     * The clock is the database transport's {@see LeaseRenewal}: a timer in a
+     * coroutine, SIGALRM in `queue:work`. Either one cuts into the job, which
+     * may be in the middle of a NATS write of its own, so the in-progress ack
+     * never uses the job's connection ({@see \Semitexa\Ledger\Application\Service\Nats\InProgressAck}). One
+     * that fails is logged once by the renewal and tried again on the next
+     * tick; the server answers nothing to it, so a delivery already lost is
+     * not known here.
+     *
+     * Renewal has ended when this returns, so no in-progress ack follows the
+     * ack or nak (after a nak it would put off the retry by a whole ack wait).
+     *
+     * @param callable(string):void $callback
+     */
+    private function runRenewed(PulledMessage $msg, callable $callback): void
+    {
+        // Whether an in-progress ack is on its way: an object, as the timer's
+        // coroutine sets it and this one reads it.
+        /** @var \ArrayObject<string, bool> $ack */
+        $ack = new \ArrayObject(['sending' => false]);
+        $renewal = new LeaseRenewal(static function () use ($msg, $ack): bool {
+            $ack['sending'] = true;
+            try {
+                $msg->progress();
+            } finally {
+                $ack['sending'] = false;
+            }
+
+            return true;
+        }, $this->ackWaitSeconds / 3);
+
+        try {
+            $renewal->start();
+            $callback($msg->body);
+        } finally {
+            $renewal->stop();
+            // A timer tick is a coroutine of its own: one caught in the
+            // middle of its ack by stop() finishes before the settlement.
+            // (A signal handler has always returned by now.)
+            while ($ack['sending'] && \Swoole\Coroutine::getCid() > 0) {
+                \Swoole\Coroutine::sleep(0.01);
+            }
+        }
     }
 
     /**
@@ -330,7 +393,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         foreach ([self::consumerName($queueName), self::ownConsumerName($queueName)] as $candidate) {
             $state = $client->consumerState($this->stream, $candidate);
             if ($state === null) {
-                if (!$client->createPullConsumerIfAbsent($this->stream, $candidate, $subject, self::ACK_WAIT, self::MAX_DELIVER)) {
+                if (!$client->createPullConsumerIfAbsent($this->stream, $candidate, $subject, $this->ackWaitSeconds, self::MAX_DELIVER)) {
                     continue;
                 }
             } elseif ($state['filterSubject'] !== $subject) {
@@ -341,7 +404,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
                     streamName:     $this->stream,
                     consumerName:   $candidate,
                     filterSubject:  $subject,
-                    ackWaitSeconds: self::ACK_WAIT,
+                    ackWaitSeconds: $this->ackWaitSeconds,
                     maxDeliver:     self::MAX_DELIVER,
                 );
             }

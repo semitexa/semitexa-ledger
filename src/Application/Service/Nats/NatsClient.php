@@ -441,6 +441,7 @@ final class NatsClient
                 nak:            static fn (float $delay) => $msg->nack($delay),
                 deliveryCount:  PulledMessage::deliveryCountFromReplyTo($msg->replyTo),
                 notBeforeMs:    (int) ($msg->payload->getHeader(PulledMessage::NOT_BEFORE_HEADER) ?? 0),
+                progress:       $msg->replyTo === null ? null : InProgressAck::sender($this->options, $msg->replyTo),
             );
         }
 

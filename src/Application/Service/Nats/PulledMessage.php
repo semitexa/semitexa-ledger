@@ -20,6 +20,7 @@ final class PulledMessage
     /**
      * @param \Closure(): void       $ack
      * @param \Closure(float): void  $nak
+     * @param (\Closure(): void)|null $progress
      */
     public function __construct(
         public readonly string $body,
@@ -31,7 +32,22 @@ final class PulledMessage
         public readonly int $deliveryCount = 0,
         /** Unix ms before which the message is not to be handled; 0 = now. */
         public readonly int $notBeforeMs = 0,
+        private readonly ?\Closure $progress = null,
     ) {}
+
+    /**
+     * Tell JetStream the message is still being worked on: its ack wait
+     * starts over. Sent on a connection of its own, never the one the message
+     * was pulled on ({@see InProgressAck}), so it is safe from a
+     * timer or a signal handler while the job itself talks to NATS. Throws
+     * when the server did not confirm it.
+     */
+    public function progress(): void
+    {
+        if ($this->progress !== null) {
+            ($this->progress)();
+        }
+    }
 
     public function ack(): void
     {
