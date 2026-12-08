@@ -13,7 +13,7 @@
         "php": "^8.4",
         "ext-sqlite3": "*",
         "semitexa/core": ">=2026.10.29.1052 || dev-master",
-        "semitexa/orm": ">=2026.09.29.0833 || dev-master",
+        "semitexa/orm": ">=2026.12.08.0801 || dev-master",
         "basis-company/nats": "^1.2"
     },
     "autoload": {
@@ -32,7 +32,7 @@
         },
         "semitexa": {
             "floors": {
-                "semitexa/orm": "2026.09.29.0833",
+                "semitexa/orm": "2026.12.08.0801",
                 "semitexa/core": "2026.10.29.1052"
             }
         }
