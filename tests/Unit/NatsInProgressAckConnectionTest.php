@@ -47,9 +47,14 @@ final class NatsInProgressAckConnectionTest extends TestCase
                         $received[$index] = '';
                         Coroutine::create(static function () use ($connection, $index, &$received): void {
                             $connection->send('INFO {"server_id":"test","version":"2.10.0","proto":1,"headers":true,"max_payload":1048576}' . "\r\n");
+                            // Counted over all that arrived: a PING split across
+                            // two reads is still answered (CodeRabbit).
+                            $answered = 0;
                             while (is_string($data = $connection->recv()) && $data !== '') {
                                 $received[$index] .= $data;
-                                $connection->send(str_repeat("PONG\r\n", substr_count($data, "PING\r\n")));
+                                $pings = substr_count($received[$index], "PING\r\n");
+                                $connection->send(str_repeat("PONG\r\n", $pings - $answered));
+                                $answered = $pings;
                             }
                             $connection->close();
                         });

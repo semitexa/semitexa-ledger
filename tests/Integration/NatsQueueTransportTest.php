@@ -765,7 +765,10 @@ final class NatsQueueTransportTest extends TestCase
         }
 
         self::assertSame(1, $runs, 'the job ran once: its delivery was renewed while it ran');
+        self::assertTrue($this->longJobFinished, 'the long callback ran to its end: renewal was exercised');
     }
+
+    private bool $longJobFinished = false;
 
     /**
      * Seconds. The pull hands a batch over up to 1.5 s after the server sent
@@ -786,26 +789,32 @@ final class NatsQueueTransportTest extends TestCase
                 $worker = new NatsTransport($clusters, retryDelaySeconds: 0.5, ackWaitSeconds: self::SHORT_ACK_WAIT);
                 $worker->publish($this->queue, 'long-job');
 
-                // A second worker on the same queue, asking all the while.
+                // A second worker on the same queue, asking all the while: it
+                // starts only once the long callback holds the delivery, so it
+                // can get the job by a redelivery and no other way (CodeRabbit).
                 $other = $this->transport(ackWaitSeconds: self::SHORT_ACK_WAIT);
-                Coroutine::create(function () use ($other, &$runs, $state, &$failure): void {
-                    try {
-                        while (!$state['done']) {
-                            $other->consumeBatch($this->queue, static function () use (&$runs): void {
-                                $runs++;
-                            });
-                            Coroutine::sleep(0.05);
+                $startOther = function () use ($other, &$runs, $state, &$failure): void {
+                    Coroutine::create(function () use ($other, &$runs, $state, &$failure): void {
+                        try {
+                            while (!$state['done']) {
+                                $other->consumeBatch($this->queue, static function () use (&$runs): void {
+                                    $runs++;
+                                });
+                                Coroutine::sleep(0.05);
+                            }
+                        } catch (\Throwable $e) {
+                            $failure ??= $e;
                         }
-                    } catch (\Throwable $e) {
-                        $failure ??= $e;
-                    }
-                });
+                    });
+                };
 
                 $deadline = microtime(true) + 5.0;
                 while ($runs === 0 && microtime(true) < $deadline) {
-                    $worker->consumeBatch($this->queue, static function () use (&$runs): void {
+                    $worker->consumeBatch($this->queue, function () use (&$runs, $startOther): void {
                         $runs++;
+                        $startOther();
                         Coroutine::sleep(2.2 * self::SHORT_ACK_WAIT);
+                        $this->longJobFinished = true;
                     });
                 }
                 // Time for a delivery that was on its way to the other worker.
