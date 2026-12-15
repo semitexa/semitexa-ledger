@@ -7,6 +7,8 @@ namespace Semitexa\Ledger\Tests\Integration;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
+use Semitexa\Ledger\Application\Service\Nats\MessageTooLargeException;
+use Semitexa\Ledger\Application\Service\Nats\PayloadLimit;
 use Semitexa\Ledger\Application\Service\Nats\NatsClient;
 use Semitexa\Ledger\Application\Service\Queue\NatsTransport;
 use Semitexa\Ledger\Domain\Model\ClusterConfig;
@@ -825,6 +827,70 @@ final class NatsQueueTransportTest extends TestCase
                 $state['done'] = true;
             }
         });
+    }
+
+    /**
+     * tk-queued-message-over-broker-limit-named. The server closes the
+     * connection on a message over its max_payload; the transport took that
+     * for a dead socket, reconnected and sent it again, and the job was lost
+     * as "Error sending data". It is refused before sending, by size, and the
+     * same socket carries the next message.
+     */
+    #[Test]
+    public function a_message_over_max_payload_is_refused_by_size_and_the_connection_stays_up(): void
+    {
+        $refusal = null;
+        $seen = [];
+        $failure = null;
+        $socketKept = null;
+
+        Coroutine\run(function () use (&$refusal, &$seen, &$failure, &$socketKept): void {
+            try {
+                $clusters = new ClusterRegistry();
+                $clusters->add(new ClusterConfig(id: 'primary', url: $this->natsUrl));
+                $clusters->connect();
+                $transport = new NatsTransport($clusters, retryDelaySeconds: 0.5);
+                $client = $clusters->getById('primary') ?? throw new \RuntimeException('no primary client');
+                $socket = new \ReflectionProperty(NatsClient::class, 'client');
+                $before = $socket->getValue($client);
+                self::assertInstanceOf(\Basis\Nats\Client::class, $before, 'connected');
+                $limit = PayloadLimit::of($before);
+
+                $job = (string) json_encode([
+                    'listenerClass' => 'App\\Listener\\MakeThumbnail',
+                    'eventClass' => 'App\\Event\\PhotoUploaded',
+                    'eventPayload' => ['bytes' => str_repeat('x', $limit)],
+                ]);
+                try {
+                    $transport->publish($this->queue, $job);
+                } catch (MessageTooLargeException $e) {
+                    $refusal = $e;
+                }
+                $transport->publish($this->queue, str_repeat('y', 100));
+                $socketKept = $socket->getValue($client) === $before;
+
+                $deadline = microtime(true) + 5.0;
+                while ($seen === [] && microtime(true) < $deadline) {
+                    $transport->consumeBatch($this->queue, static function (string $payload) use (&$seen): void {
+                        $seen[] = $payload;
+                    });
+                }
+            } catch (\Throwable $e) {
+                $failure = $e;
+            }
+        });
+
+        if ($failure !== null) {
+            throw $failure;
+        }
+
+        self::assertInstanceOf(MessageTooLargeException::class, $refusal, 'refused before it was sent');
+        self::assertGreaterThan($refusal->limit, $refusal->size);
+        self::assertStringContainsString("The message to 'semitexa.queue.{$this->queue}' (App\\Event\\PhotoUploaded for App\\Listener\\MakeThumbnail) is {$refusal->size} bytes", $refusal->getMessage());
+        self::assertStringContainsString("at most {$refusal->limit} (max_payload)", $refusal->getMessage());
+        self::assertStringContainsString('semitexa/storage', $refusal->getMessage());
+        self::assertTrue($socketKept, 'no reconnect: the same socket sent the next message');
+        self::assertSame([str_repeat('y', 100)], $seen, 'the small message is unchanged, and the big one was never stored');
     }
 
     private function transport(?int $walkLimit = null, float $ackWaitSeconds = 300.0): NatsTransport
