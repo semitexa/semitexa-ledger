@@ -17,9 +17,14 @@ final class MessageTooLargeException extends \RuntimeException
         parent::__construct($message);
     }
 
-    /** @param string|null $what the queued message's class, when the publisher knows it */
-    public static function publishing(string $subject, int $size, int $limit, ?string $what = null): self
+    /**
+     * Names the subject, both sizes and, for a queued job, what it carries:
+     * its event or request class and who handles it. Read from the body on
+     * the refusal alone, so every publisher's refusal says it, a retry's too.
+     */
+    public static function publishing(string $subject, int $size, int $limit, string $body = ''): self
     {
+        $what = self::queuedJobOf($body);
         $what = $what === null ? '' : " ({$what})";
 
         return new self(
@@ -30,17 +35,15 @@ final class MessageTooLargeException extends \RuntimeException
         );
     }
 
-    /** The same refusal, naming what the queued job carries: its event or request class and who handles it. */
-    public function forQueuedJob(string $subject, string $payload): self
+    private static function queuedJobOf(string $body): ?string
     {
-        $data = json_decode($payload, true);
+        $data = json_decode($body, true);
         $data = is_array($data) ? $data : [];
         $message = $data['eventClass'] ?? $data['requestClass'] ?? null;
         $target = $data['listenerClass'] ?? $data['handlerClass'] ?? $data['handler'] ?? null;
         $message = is_string($message) && $message !== '' ? $message : null;
         $target = is_string($target) && $target !== '' ? $target : null;
-        $what = $message !== null && $target !== null ? "{$message} for {$target}" : ($message ?? $target);
 
-        return self::publishing($subject, $this->size, $this->limit, $what);
+        return $message !== null && $target !== null ? "{$message} for {$target}" : ($message ?? $target);
     }
 }

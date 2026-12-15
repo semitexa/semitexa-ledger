@@ -144,7 +144,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         try {
             $attempt();
         } catch (MessageTooLargeException $e) {
-            throw $e->forQueuedJob($subject, $payload);
+            throw $e;
         } catch (\Throwable) {
             // A socket that died with a NATS restart fails the first call —
             // the stream setup or the send ('Error sending data'). Publishers
