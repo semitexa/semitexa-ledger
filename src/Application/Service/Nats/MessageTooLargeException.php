@@ -29,7 +29,8 @@ final class MessageTooLargeException extends \RuntimeException
 
         return new self(
             "The message to '{$subject}'{$what} is {$size} bytes; this NATS server takes at most {$limit} (max_payload). "
-                . 'Store the bytes with semitexa/storage and queue a reference to them.',
+                . 'Store the bytes with semitexa/storage and queue a reference to them. '
+                . 'A max_payload raised since this worker connected is read when it reconnects: restart the workers (server:restart).',
             $size,
             $limit,
         );

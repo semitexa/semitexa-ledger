@@ -51,5 +51,7 @@ final class NatsWireSizeTest extends TestCase
         self::assertStringContainsString("'q' (App\\E for App\\L) is 9 bytes", MessageTooLargeException::publishing('q', 9, 8, $event)->getMessage());
         self::assertStringContainsString("'q' (App\\R for App\\H) is 9 bytes", MessageTooLargeException::publishing('q', 9, 8, $handler)->getMessage());
         self::assertStringContainsString("'q' is 9 bytes", MessageTooLargeException::publishing('q', 9, 8, 'not json')->getMessage());
+        // A raised limit reaches a running worker on reconnect: the refusal says so where the operator reads it.
+        self::assertStringContainsString('restart the workers (server:restart)', MessageTooLargeException::publishing('q', 9, 8)->getMessage());
     }
 }
