@@ -176,6 +176,7 @@ final class NatsClient
      */
     public function jetStreamPublish(string $subject, string $payload, array $headers = [], float $timeoutSeconds = 5.0): int
     {
+        PayloadLimit::assertFits($subject, $payload, $headers, $this->reconnectingOnFailure(fn (): int => PayloadLimit::of($this->client())));
         $reply = $this->reconnectingOnFailure(
             fn () => $this->client()->dispatch($subject, new Payload($payload, $headers), $timeoutSeconds),
         );

@@ -8,6 +8,7 @@ use Semitexa\Core\Environment;
 use Semitexa\Core\Log\StaticLoggerBridge;
 use Semitexa\Core\Queue\DelayedQueueTransportInterface;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
+use Semitexa\Ledger\Application\Service\Nats\MessageTooLargeException;
 use Semitexa\Ledger\Application\Service\Nats\PulledMessage;
 use Semitexa\Ledger\Application\Service\Nats\StreamMaxAge;
 use Semitexa\Orm\Application\Service\Queue\LeaseRenewal;
@@ -142,6 +143,8 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
 
         try {
             $attempt();
+        } catch (MessageTooLargeException $e) {
+            throw $e->forQueuedJob($subject, $payload);
         } catch (\Throwable) {
             // A socket that died with a NATS restart fails the first call —
             // the stream setup or the send ('Error sending data'). Publishers
