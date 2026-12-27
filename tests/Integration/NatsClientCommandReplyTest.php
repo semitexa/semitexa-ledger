@@ -38,7 +38,9 @@ final class NatsClientCommandReplyTest extends TestCase
         $seenReplyTo = null;
         $failure = null;
 
-        Coroutine\run(function () use ($subject, &$answer, &$seenReplyTo, &$failure): void {
+        $replies = [];
+
+        Coroutine\run(function () use ($subject, &$answer, &$seenReplyTo, &$failure, &$replies): void {
             $responder = new NatsClient(new ClusterConfig(id: 'responder', url: $this->natsUrl));
             $responder->subscribe($subject, function (string $body, ?string $replyTo) use (&$seenReplyTo): string {
                 $seenReplyTo = $replyTo;
@@ -55,10 +57,17 @@ final class NatsClientCommandReplyTest extends TestCase
             try {
                 $requester = new NatsClient(new ClusterConfig(id: 'requester', url: $this->natsUrl));
                 $answer = $requester->request($subject, 'ping', 3.0);
-                // Exactly one reply: a second, empty one would arrive with no
-                // handler left for it and make this next read throw.
-                Coroutine::sleep(0.3);
-                $requester->process(0.3);
+                // Exactly one reply: whoever listens where it is sent would get a second, empty one.
+                $inbox = $subject . '.inbox';
+                $requester->subscribe($inbox, static function (string $body) use (&$replies): null {
+                    $replies[] = $body;
+
+                    return null;
+                });
+                $requester->publish($subject, 'once', $inbox);
+                for ($until = microtime(true) + 0.6; microtime(true) < $until;) {
+                    $requester->process(0.1);
+                }
             } catch (\Throwable $e) {
                 $failure = $e;
             } finally {
@@ -69,6 +78,7 @@ final class NatsClientCommandReplyTest extends TestCase
         self::assertNull($failure, $failure?->getMessage() ?? '');
         self::assertNotNull($seenReplyTo, 'the handler must be told where to answer');
         self::assertSame('pong:ping', $answer);
+        self::assertSame(['pong:once'], $replies);
     }
 
     #[Test]

@@ -8,6 +8,7 @@ use Semitexa\Core\Environment;
 use Semitexa\Core\Log\StaticLoggerBridge;
 use Semitexa\Core\Queue\DelayedQueueTransportInterface;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
+use Semitexa\Ledger\Application\Service\Nats\ConnectionBusyException;
 use Semitexa\Ledger\Application\Service\Nats\MessageTooLargeException;
 use Semitexa\Ledger\Application\Service\Nats\PulledMessage;
 use Semitexa\Ledger\Application\Service\Nats\StreamMaxAge;
@@ -128,32 +129,11 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     /** @param array<string, string> $extraHeaders */
     private function send(string $queueName, string $payload, array $extraHeaders): void
     {
-        $subject = $this->subjectPrefix . $queueName;
-
         // One id for both attempts: JetStream drops a second copy with the
         // same Nats-Msg-Id inside its duplicate window, so a retry after a
         // send the server did store (an ack that timed out) cannot deliver a
         // job twice — a second email, say.
-        $headers = ['Nats-Msg-Id' => 'q-' . bin2hex(random_bytes(16))] + $extraHeaders;
-
-        $attempt = function () use ($subject, $payload, $headers): void {
-            $this->ensureQueueStream();
-            $this->primaryClient()->jetStreamPublish($subject, $payload, $headers);
-        };
-
-        try {
-            $attempt();
-        } catch (MessageTooLargeException $e) {
-            throw $e;
-        } catch (\Throwable) {
-            // A socket that died with a NATS restart fails the first call —
-            // the stream setup or the send ('Error sending data'). Publishers
-            // do not retry: media ingest logged the failure and left the
-            // variant queued forever. So the transport drops the socket and
-            // retries once, setup included, on a fresh connection.
-            $this->primaryClient()->reconnect();
-            $attempt();
-        }
+        $this->publishOnce($this->subjectPrefix . $queueName, $payload, ['Nats-Msg-Id' => 'q-' . bin2hex(random_bytes(16))] + $extraHeaders);
     }
 
     public function stop(): void
@@ -516,7 +496,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
             return false;
         }
         $retry = \Semitexa\Core\Queue\DeadLetter::fromStored($id, $queue, $message['data'])->retryPayload();
-        $this->publishOnce($this->subjectPrefix . $queue, $retry, "dlq-retry-{$message['seq']}");
+        $this->publishOnce($this->subjectPrefix . $queue, $retry, ['Nats-Msg-Id' => "dlq-retry-{$message['seq']}"]);
         // Queued, but still listed: the operator saw the raw error, took the
         // retry for failed, and ran it again; past JetStream's duplicate
         // window that queued the job a second time.
@@ -542,20 +522,27 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
 
     private function markHandled(string $queue, int $seq): void
     {
-        $this->publishOnce($this->subjectPrefix . $queue . '.failed.handled', (string) $seq, "dlq-done-{$seq}");
+        $this->publishOnce($this->subjectPrefix . $queue . '.failed.handled', (string) $seq, ['Nats-Msg-Id' => "dlq-done-{$seq}"]);
     }
 
-    /** With publish()'s reconnect-and-retry: a stale socket after a NATS restart must not lose a tombstone. */
-    private function publishOnce(string $subject, string $payload, string $messageId): void
+    /** @param array<string, string> $headers with the Nats-Msg-Id that makes one message of both attempts */
+    private function publishOnce(string $subject, string $payload, array $headers): void
     {
-        $attempt = function () use ($subject, $payload, $messageId): void {
+        $attempt = function () use ($subject, $payload, $headers): void {
             $this->ensureQueueStream();
-            $this->primaryClient()->jetStreamPublish($subject, $payload, ['Nats-Msg-Id' => $messageId]);
+            $this->primaryClient()->jetStreamPublish($subject, $payload, $headers);
         };
+
         try {
             $attempt();
+        } catch (MessageTooLargeException|ConnectionBusyException $e) {
+            throw $e;
         } catch (\Throwable) {
-            $this->primaryClient()->reconnect();
+            // A socket that died with a NATS restart fails the first call —
+            // the stream setup or the send ('Error sending data'). Publishers
+            // do not retry: media ingest logged the failure and left the
+            // variant queued forever. The client has dropped such a socket: the
+            // second try, setup included, gets a fresh one.
             $attempt();
         }
     }
@@ -686,6 +673,9 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         ]);
         try {
             StreamMaxAge::ensure($client, $this->stream, $maxAge);
+        } catch (ConnectionBusyException $e) {
+            // Nobody was asked: the next job sets it.
+            throw $e;
         } catch (\Throwable $e) {
             // The queue still works on a stream whose age could not be set.
             StaticLoggerBridge::warning('queue', 'NATS QUEUE stream: its max age could not be set; it keeps every message', [

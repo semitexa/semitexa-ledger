@@ -42,11 +42,7 @@ final class InProgressAck
                     throw new \RuntimeException('NATS did not confirm an in-progress ack.');
                 }
             } finally {
-                try {
-                    $client->disconnect();
-                } catch (\Throwable) {
-                    // Dropped either way.
-                }
+                Question::hangUp($client);
             }
         };
     }

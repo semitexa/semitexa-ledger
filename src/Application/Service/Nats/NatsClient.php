@@ -4,13 +4,11 @@ declare(strict_types=1);
 
 namespace Semitexa\Ledger\Application\Service\Nats;
 
-use Semitexa\Core\Log\StaticLoggerBridge;
 use Semitexa\Core\Support\Row;
 use Semitexa\Ledger\Domain\Model\ClusterConfig;
 
 use Basis\Nats\Client;
 use Basis\Nats\Configuration;
-use Basis\Nats\Consumer\DeliverPolicy;
 use Basis\Nats\Message\Msg;
 use Basis\Nats\Message\Payload;
 
@@ -22,7 +20,8 @@ use Basis\Nats\Message\Payload;
  *
  * Swoole compatibility: basis-company/nats uses PHP socket streams.
  * SWOOLE_HOOK_ALL (enabled in SwooleBootstrap) converts these to
- * coroutine-friendly I/O automatically.
+ * coroutine-friendly I/O automatically. One coroutine at a time talks on the
+ * connection, see {@see ConnectionTurn}: every operation below takes its turn.
  */
 final class NatsClient
 {
@@ -34,6 +33,8 @@ final class NatsClient
 
     /** @var array<string, mixed> */
     private readonly array $options;
+
+    private readonly ConnectionTurn $turn;
 
     /** Seconds of empty pulls after which the connection is proven alive. */
     private const LIVENESS_AFTER = 10.0;
@@ -82,6 +83,7 @@ final class NatsClient
         }
 
         $this->options = $options;
+        $this->turn = new ConnectionTurn();
         $this->client = $this->newClient();
         $this->aliveAt = microtime(true);
     }
@@ -93,18 +95,26 @@ final class NatsClient
      * the client it is dead, every later request on it times out, and the
      * library never reconnects on its own. Measured in the two-node harness —
      * after the network healed, both nodes kept failing with "Processing
-     * timeout" until restarted. Every operation below therefore reconnects on
-     * failure; the caller's retry then runs on a new socket.
+     * timeout" until restarted. Every operation below therefore drops it when it
+     * fails, and the caller's retry runs on a new socket. Not subscribe() and
+     * process(): a new socket would have no subscription. Nor an ack or a nak.
      */
     public function reconnect(): void
+    {
+        try {
+            $this->turn->run($this->drop(...));
+        } catch (ConnectionBusyException) {
+            // Another coroutine is using it: closing it under that one is what the turns are there to prevent.
+        }
+    }
+
+    private function drop(): void
     {
         $stale = $this->client;
         $this->client = null;
 
-        try {
-            $stale?->disconnect();
-        } catch (\Throwable) {
-            // A dead socket cannot be closed cleanly; it is dropped either way.
+        if ($stale !== null) {
+            Question::hangUp($stale);
         }
     }
 
@@ -118,10 +128,17 @@ final class NatsClient
         return new Client(new Configuration($this->options));
     }
 
-    /** This cluster's JetStream API, for stream administration (QueueStreamMaxAge). */
-    public function jetStream(): \Basis\Nats\Api
+    /**
+     * Asks this cluster's JetStream API ({@see StreamMaxAge} does), with nobody else's question in between.
+     * The API, its streams and consumers talk on the connection: none may be kept for later.
+     *
+     * @template T
+     * @param callable(\Basis\Nats\Api): T $asks
+     * @return T
+     */
+    public function jetStream(callable $asks): mixed
     {
-        return $this->client()->getApi();
+        return $this->reconnectingOnFailure(fn (): mixed => $asks($this->client()->getApi()));
     }
 
     private function client(): Client
@@ -131,7 +148,9 @@ final class NatsClient
 
     /**
      * $answers are JetStream error codes that are an answer, not a failure
-     * ("no such consumer"): null for them, and the socket is kept.
+     * ("no such consumer"): null for them, and the socket is kept. A failure
+     * drops the socket before the next coroutine gets its turn: a late answer
+     * on it is nobody's.
      *
      * @template T
      * @param callable(): T $operation
@@ -140,15 +159,17 @@ final class NatsClient
      */
     private function reconnectingOnFailure(callable $operation, array $answers = []): mixed
     {
-        try {
-            return $operation();
-        } catch (\Throwable $e) {
-            if (in_array($e->getCode(), $answers, true)) {
-                return null;
+        return $this->turn->run(function () use ($operation, $answers): mixed {
+            try {
+                return $operation();
+            } catch (\Throwable $e) {
+                if (in_array($e->getCode(), $answers, true)) {
+                    return null;
+                }
+                $this->drop();
+                throw $e;
             }
-            $this->reconnect();
-            throw $e;
-        }
+        });
     }
 
     /**
@@ -178,9 +199,7 @@ final class NatsClient
     {
         $message = new Payload($payload, $headers);
         PayloadLimit::assertFits($subject, $message, $this->reconnectingOnFailure(fn (): int => PayloadLimit::of($this->client())));
-        $reply = $this->reconnectingOnFailure(fn () => $this->client()->dispatch($subject, $message, $timeoutSeconds));
-
-        $body = $reply instanceof Payload ? $reply->body : (is_string($reply) ? $reply : '');
+        $body = $this->reconnectingOnFailure(fn (): string => Question::ask($this->client(), $subject, $message, $timeoutSeconds));
         $ack  = json_decode($body, true);
 
         if (!is_array($ack) || isset($ack['error']) || !is_int($ack['seq'] ?? null)) {
@@ -199,7 +218,7 @@ final class NatsClient
      */
     public function publish(string $subject, string $payload, ?string $replyTo = null): void
     {
-        $this->client()->publish($subject, $payload, $replyTo);
+        $this->reconnectingOnFailure(fn () => $this->client()->publish($subject, $payload, $replyTo));
     }
 
     /**
@@ -209,82 +228,42 @@ final class NatsClient
      */
     public function request(string $subject, string $payload, float $timeoutSeconds = 5.0): string
     {
-        $response = null;
-
-        // Basis\Nats\Client::request() waits via process($this->configuration->timeout) —
-        // a single blocking read bounded by the CONFIGURATION timeout, not by the stream
-        // timeout that setTimeout()/Connection::setTimeout() adjusts. That stream timeout
-        // only governs how long a single fread() blocks; the actual wait budget for
-        // request()'s reply loop comes straight from $client->configuration->timeout,
-        // which is fixed to 1.0s at construction (Configuration::$timeout). Without also
-        // overriding it here, a caller-specified $timeoutSeconds (e.g. 5.0) is silently
-        // capped at ~1s and the RuntimeException below lies about how long it waited.
-        //
-        // setTimeout() lazily opens the connection (Connection::init()), which can
-        // throw. The configuration change is therefore made inside the protected
-        // region so a failed setup still restores it — otherwise a later connect
-        // attempt would run with this request's timeout. The stream timeout is only
-        // restored when setup succeeded: restoring it would re-enter init().
-        $previousTimeout = $this->client()->configuration->timeout;
-        $timeoutConfigured = false;
-
-        try {
-            $this->client()->configuration->timeout = $timeoutSeconds;
-            $this->client()->setTimeout($timeoutSeconds);
-            $timeoutConfigured = true;
-
-            // The library passes the reply as a Payload, not a string: typed
-            // `string $body`, every request that got an answer died in a
-            // TypeError, and only the timeout path was ever exercised.
-            $this->client()->request($subject, $payload, function (Payload|string $reply) use (&$response): void {
-                $response = $reply instanceof Payload ? $reply->body : $reply;
-            });
-        } finally {
-            $this->client()->configuration->timeout = $previousTimeout;
-            if ($timeoutConfigured) {
-                $this->client()->setTimeout($previousTimeout);
-            }
-        }
-
-        if ($response === null) {
-            throw new \RuntimeException("NATS request to '{$subject}' timed out after {$timeoutSeconds}s");
-        }
-
-        return $response;
+        return Question::apart($this->options, $subject, $payload, $timeoutSeconds);
     }
 
     /**
      * Ensure a JetStream stream exists with the given configuration.
-     * Creates it if absent; updates subjects if the stream already exists.
+     * Creates it if absent; one that is there is left as it is.
      *
-     * @param array<string, mixed> $config  Stream configuration map
+     * @param array{subjects?: list<string>, max_age?: int, max_bytes?: int, storage?: string, duplicate_window?: int|float} $config
      */
     public function ensureStream(string $streamName, array $config): void
     {
-        $api    = $this->client()->getApi();
-        $stream = $api->getStream($streamName);
+        $this->reconnectingOnFailure(function () use ($streamName, $config): void {
+            $stream = $this->client()->getApi()->getStream($streamName);
 
-        $streamConfig = $stream->getConfiguration();
-        $streamConfig->setSubjects($config['subjects'] ?? []);
+            $streamConfig = $stream->getConfiguration();
+            $streamConfig->setSubjects($config['subjects'] ?? []);
 
-        if (isset($config['max_age'])) {
-            $streamConfig->setMaxAge($config['max_age']);
-        }
-        if (isset($config['max_bytes'])) {
-            // The library has setMaxBytes(); setMaxBytesPerSubject() never
-            // existed, so any stream configured with max_bytes died here.
-            $streamConfig->setMaxBytes($config['max_bytes']);
-        }
-        if (isset($config['storage'])) {
-            $streamConfig->setStorageBackend($config['storage']);
-        }
-        if (isset($config['duplicate_window'])) {
-            $streamConfig->setDuplicateWindow($config['duplicate_window']);
-        }
+            if (isset($config['max_age'])) {
+                $streamConfig->setMaxAge($config['max_age']);
+            }
+            if (isset($config['max_bytes'])) {
+                // The library has setMaxBytes(); setMaxBytesPerSubject() never
+                // existed, so any stream configured with max_bytes died here.
+                $streamConfig->setMaxBytes($config['max_bytes']);
+            }
+            if (isset($config['storage'])) {
+                $streamConfig->setStorageBackend($config['storage']);
+            }
+            if (isset($config['duplicate_window'])) {
+                $streamConfig->setDuplicateWindow($config['duplicate_window']);
+            }
 
-        if (!$stream->exists()) {
-            $stream->create();
-        }
+            if (!$stream->exists()) {
+                $stream->create();
+            }
+        });
     }
 
     /**
@@ -305,86 +284,13 @@ final class NatsClient
         ?float $ackWaitSeconds = null,
         ?int $maxDeliver = null,
     ): void {
-        $api      = $this->client()->getApi();
-        $stream   = $api->getStream($streamName);
-        $consumer = $stream->getConsumer($consumerName);
-
-        $cfg = $consumer->getConfiguration();
-        $cfg->setSubjectFilter($filterSubject);
-        $cfg->setAckPolicy('explicit');
-
-        if ($ackWaitSeconds !== null) {
-            $cfg->setAckWait((int) ($ackWaitSeconds * 1_000_000_000));
-        }
-        if ($maxDeliver !== null) {
-            $cfg->setMaxDeliver($maxDeliver);
-        }
-
-        if ($startSequence > 0) {
-            $cfg->setDeliverPolicy(DeliverPolicy::BY_START_SEQUENCE);
-            $cfg->setStartSequence($startSequence);
-        } else {
-            $cfg->setDeliverPolicy(DeliverPolicy::ALL);
-        }
-
-        $consumer->create();
-
-        if ($ackWaitSeconds !== null || $maxDeliver !== null) {
-            $this->reconcileConsumer(
-                $streamName,
-                $consumerName,
-                $ackWaitSeconds !== null ? (int) ($ackWaitSeconds * 1_000_000_000) : null,
-                $maxDeliver,
-            );
-        }
-    }
-
-    /**
-     * Bring an EXISTING durable consumer's redelivery settings to what the
-     * caller needs. create() leaves an existing consumer as it is, and the
-     * legacy DURABLE.CREATE call answers "ok" on one without changing it — so
-     * a queue consumer made before acks moved after the handler kept the
-     * default 30 s ack_wait, and every job running longer than that was
-     * delivered a second time while the first was still working.
-     *
-     * Uses CONSUMER.CREATE with action=update (NATS 2.10+), which changes the
-     * editable fields in place. On an older server the consumer is left as it
-     * is and the mismatch is logged.
-     */
-    private function reconcileConsumer(string $streamName, string $consumerName, ?int $ackWaitNanos, ?int $maxDeliver): void
-    {
-        $info   = $this->client()->api("CONSUMER.INFO.{$streamName}.{$consumerName}");
-        $config = $info instanceof Payload ? json_decode((string) json_encode($info->getValue('config')), true) : null;
-        if (!is_array($config)) {
-            return;
-        }
-
-        $wanted = array_filter(['ack_wait' => $ackWaitNanos, 'max_deliver' => $maxDeliver], static fn (?int $v): bool => $v !== null);
-        $stale  = array_filter($wanted, static fn (int $v, string $key): bool => ($config[$key] ?? null) !== $v, ARRAY_FILTER_USE_BOTH);
-        if ($stale === []) {
-            return;
-        }
-
-        try {
-            $this->client()->api("CONSUMER.CREATE.{$streamName}.{$consumerName}", [
-                'stream_name' => $streamName,
-                'config'      => array_replace($config, $stale),
-                'action'      => 'update',
-            ]);
-            StaticLoggerBridge::info('ledger', 'NATS consumer settings updated', ['consumer' => $consumerName, 'settings' => $stale]);
-        } catch (\Throwable $e) {
-            StaticLoggerBridge::warning('ledger', 'NATS consumer keeps outdated settings (server could not update it)', [
-                'consumer' => $consumerName,
-                'wanted'   => $stale,
-                'error'    => $e->getMessage(),
-            ]);
-        }
+        $this->reconnectingOnFailure(fn () => DurableConsumer::resume($this->client(), $streamName, $consumerName, $filterSubject, $startSequence, $ackWaitSeconds, $maxDeliver));
     }
 
     /** One numeric setting of a durable consumer, e.g. 'ack_wait' (nanoseconds). */
     public function consumerSetting(string $streamName, string $consumerName, string $setting): int
     {
-        return self::apiInt($this->client()->api("CONSUMER.INFO.{$streamName}.{$consumerName}"), "config.{$setting}");
+        return self::apiInt($this->reconnectingOnFailure(fn (): ?object => $this->client()->api("CONSUMER.INFO.{$streamName}.{$consumerName}")), "config.{$setting}");
     }
 
     /**
@@ -437,8 +343,8 @@ final class NatsClient
             $messages[] = new PulledMessage(
                 body:           $msg->payload->body,
                 streamSequence: PulledMessage::streamSequenceFromReplyTo($msg->replyTo),
-                ack:            static fn () => $msg->ack(),
-                nak:            static fn (float $delay) => $msg->nack($delay),
+                ack:            fn () => $this->turn->run(static fn () => $msg->ack()),
+                nak:            fn (float $delay) => $this->turn->run(static fn () => $msg->nack($delay)),
                 deliveryCount:  PulledMessage::deliveryCountFromReplyTo($msg->replyTo),
                 notBeforeMs:    (int) ($msg->payload->getHeader(PulledMessage::NOT_BEFORE_HEADER) ?? 0),
                 progress:       $msg->replyTo === null ? null : InProgressAck::sender($this->options, $msg->replyTo),
@@ -484,7 +390,7 @@ final class NatsClient
     public function streamMessageCount(string $streamName, ?string $subject = null): int
     {
         if ($subject === null) {
-            return self::apiInt($this->client()->getApi()->getStream($streamName)->info(), 'state.messages');
+            return self::apiInt($this->reconnectingOnFailure(fn (): mixed => $this->client()->getApi()->getStream($streamName)->info()), 'state.messages');
         }
         $info = $this->reconnectingOnFailure(fn (): ?object => $this->client()->api("STREAM.INFO.{$streamName}", ['subjects_filter' => $subject]), [self::STREAM_NOT_FOUND]);
         $subjects = $info instanceof Payload && $info->getValue('error.err_code') === null ? $info->getValue('state.subjects') : null;
@@ -497,12 +403,10 @@ final class NatsClient
     public function hasJetStream(): bool
     {
         try {
-            $this->client()->getApi()->getInfo();
+            $this->reconnectingOnFailure(fn () => $this->client()->getApi()->getInfo());
 
             return true;
         } catch (\Throwable) {
-            $this->reconnect();
-
             return false;
         }
     }
@@ -510,7 +414,7 @@ final class NatsClient
     /** Deliveries of a consumer still waiting for an ack. */
     public function pendingAcks(string $streamName, string $consumerName): int
     {
-        return self::apiInt($this->client()->getApi()->getStream($streamName)->getConsumer($consumerName)->info(), 'num_ack_pending');
+        return self::apiInt($this->reconnectingOnFailure(fn (): mixed => $this->client()->getApi()->getStream($streamName)->getConsumer($consumerName)->info()), 'num_ack_pending');
     }
 
     /**
@@ -568,25 +472,19 @@ final class NatsClient
         float $ackWaitSeconds,
         int $maxDeliver,
     ): bool {
-        try {
-            $this->client()->api("CONSUMER.CREATE.{$streamName}.{$consumerName}", [
-                'stream_name' => $streamName,
-                'config'      => [
-                    'durable_name'   => $consumerName,
-                    'filter_subject' => $filterSubject,
-                    'ack_policy'     => 'explicit',
-                    'deliver_policy' => 'all',
-                    'replay_policy'  => 'instant',
-                    'ack_wait'       => (int) ($ackWaitSeconds * 1_000_000_000),
-                    'max_deliver'    => $maxDeliver,
-                ],
-                'action'      => 'create',
-            ]);
-        } catch (\Throwable $e) {
-            if ($e->getCode() !== self::CONSUMER_EXISTS) {
-                throw $e;
-            }
-        }
+        $this->reconnectingOnFailure(fn (): ?object => $this->client()->api("CONSUMER.CREATE.{$streamName}.{$consumerName}", [
+            'stream_name' => $streamName,
+            'config'      => [
+                'durable_name'   => $consumerName,
+                'filter_subject' => $filterSubject,
+                'ack_policy'     => 'explicit',
+                'deliver_policy' => 'all',
+                'replay_policy'  => 'instant',
+                'ack_wait'       => (int) ($ackWaitSeconds * 1_000_000_000),
+                'max_deliver'    => $maxDeliver,
+            ],
+            'action'      => 'create',
+        ]), [self::CONSUMER_EXISTS]);
 
         return ($this->consumerState($streamName, $consumerName)['filterSubject'] ?? null) === $filterSubject;
     }
@@ -594,10 +492,12 @@ final class NatsClient
     /** Remove a durable consumer. Test and operator cleanup. */
     public function deleteConsumer(string $streamName, string $consumerName): void
     {
-        $consumer = $this->client()->getApi()->getStream($streamName)->getConsumer($consumerName);
-        if ($consumer->exists()) {
-            $consumer->delete();
-        }
+        $this->reconnectingOnFailure(function () use ($streamName, $consumerName): void {
+            $consumer = $this->client()->getApi()->getStream($streamName)->getConsumer($consumerName);
+            if ($consumer->exists()) {
+                $consumer->delete();
+            }
+        });
     }
 
     /**
@@ -661,16 +561,20 @@ final class NatsClient
     /** Remove a stream and every message in it. Test and operator cleanup. */
     public function deleteStream(string $streamName): void
     {
-        $stream = $this->client()->getApi()->getStream($streamName);
-        if ($stream->exists()) {
-            $stream->delete();
-        }
+        $this->reconnectingOnFailure(function () use ($streamName): void {
+            $stream = $this->client()->getApi()->getStream($streamName);
+            if ($stream->exists()) {
+                $stream->delete();
+            }
+        });
     }
 
     /**
      * Subscribe to a subject (core NATS, not JetStream). Used by CommandProcessor
      * to receive commands routed to this node. The callback gets (body,
      * replyTo, Payload) and returns the reply for a requester, or null.
+     * On a client of its own: any other operation that fails drops the
+     * connection, and the subscription with it.
      */
     public function subscribe(string $subject, callable $callback): void
     {
@@ -679,12 +583,12 @@ final class NatsClient
         // __get always gave null). And whatever the handler returns is THE
         // reply: the library sends it itself whenever the message asked for
         // one, on every process() path — including the waits inside
-        // request() and jetStreamPublish(), which share this connection. A
+        // jetStreamPublish(), which shares this connection. A
         // handler that published its own answer as well produced a second,
         // empty reply that a later process() choked on.
-        $this->client()->subscribe($subject, function (Payload $payload, ?string $replyTo = null) use ($callback): mixed {
+        $this->turn->run(fn () => $this->client()->subscribe($subject, function (Payload $payload, ?string $replyTo = null) use ($callback): mixed {
             return $callback($payload->body, $replyTo, $payload);
-        });
+        }));
     }
 
     /**
@@ -692,6 +596,6 @@ final class NatsClient
      */
     public function process(float $timeoutSeconds = 0.0): void
     {
-        $this->client()->process($timeoutSeconds);
+        $this->turn->run(fn () => $this->client()->process($timeoutSeconds));
     }
 }

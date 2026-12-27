@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Semitexa\Ledger\Tests\Integration;
 
+use Basis\Nats\Api;
+use Basis\Nats\Stream\Stream;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Ledger\Application\Service\Nats\NatsClient;
@@ -22,11 +24,19 @@ final class NatsQueueStreamMaxAgeTest extends TestCase
 
     private const STREAM = 'MAXAGE_PROBE';
 
+    /** Looked at on a connection of its own: a refused update drops the one that asked for it. */
+    private static function stream(): Stream
+    {
+        $looks = new NatsClient(new ClusterConfig(id: 'look', url: self::reachableNatsUrl()));
+
+        return $looks->jetStream(static fn (Api $api): Stream => $api->getStream(self::STREAM));
+    }
+
     #[Test]
     public function an_existing_stream_gets_its_max_age_and_keeps_the_rest(): void
     {
         $client = new NatsClient(new ClusterConfig(id: 'admin', url: self::reachableNatsUrl()));
-        $stream = $client->jetStream()->getStream(self::STREAM);
+        $stream = self::stream();
         if ($stream->exists()) {
             $stream->delete();
         }
@@ -59,7 +69,7 @@ final class NatsQueueStreamMaxAgeTest extends TestCase
     public function a_hand_tuned_stream_keeps_every_other_field(): void
     {
         $client = new NatsClient(new ClusterConfig(id: 'admin', url: self::reachableNatsUrl()));
-        $stream = $client->jetStream()->getStream(self::STREAM);
+        $stream = self::stream();
         if ($stream->exists()) {
             $stream->delete();
         }
@@ -99,7 +109,7 @@ final class NatsQueueStreamMaxAgeTest extends TestCase
     public function a_refused_update_throws(): void
     {
         $client = new NatsClient(new ClusterConfig(id: 'admin', url: self::reachableNatsUrl()));
-        $stream = $client->jetStream()->getStream(self::STREAM);
+        $stream = self::stream();
         if ($stream->exists()) {
             $stream->delete();
         }

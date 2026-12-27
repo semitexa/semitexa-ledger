@@ -5,6 +5,20 @@ Changes to `semitexa/ledger` that a consuming application can notice. Sections a
 next release tag. This file is machine-read by `update:changelog` and the OS
 "What's new" surface — keep entries short and operator-facing.
 
+## Unreleased
+
+### Fixed
+- Two requests of one worker that queued an event or a job through NATS at the
+  same moment stopped that worker: both read one connection, the read of the
+  second was refused and tried again without a pause, and `swoole.log` grew by
+  hundreds of megabytes a minute. The coroutines of a worker now use the
+  connection one after another; one that waits longer than 5 seconds for it gets
+  a `ConnectionBusyException`, as it gets any other failure to publish.
+- A worker whose NATS took longer than a second to answer did nothing else until
+  the answer came or the time was up. The other requests now go on meanwhile. A
+  command that another node answers (`CommandBus::sendAndWait()`) is asked on a
+  connection of its own, closed after the answer.
+
 ## 2026.12.09.0110 — 2026-12-09
 
 ### Fixed
