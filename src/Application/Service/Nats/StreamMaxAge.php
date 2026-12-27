@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Semitexa\Ledger\Application\Service\Nats;
 
+use Basis\Nats\Api;
 use Semitexa\Core\Log\StaticLoggerBridge;
 
 /**
@@ -23,7 +24,12 @@ final class StreamMaxAge
      */
     public static function ensure(NatsClient $client, string $streamName, int $maxAgeNanoSeconds): bool
     {
-        $stream = $client->jetStream()->getStream($streamName);
+        return $client->jetStream(static fn (Api $api): bool => self::change($api, $streamName, $maxAgeNanoSeconds));
+    }
+
+    private static function change(Api $api, string $streamName, int $maxAgeNanoSeconds): bool
+    {
+        $stream = $api->getStream($streamName);
         if (!$stream->exists()) {
             return false;
         }
