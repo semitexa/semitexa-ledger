@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace Semitexa\Ledger\Tests\Integration;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Core\Environment;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
 use Semitexa\Ledger\Application\Service\Nats\ConnectionBusyException;
 use Semitexa\Ledger\Application\Service\Nats\ConnectionTurn;
+use Semitexa\Ledger\Application\Service\Nats\InProgressAck;
 use Semitexa\Ledger\Application\Service\Nats\NatsClient;
 use Semitexa\Ledger\Application\Service\Nats\StreamMaxAge;
 use Semitexa\Ledger\Application\Service\Queue\NatsTransport;
@@ -233,6 +235,66 @@ final class NatsClientInAWorkerTest extends TestCase
     }
 
     #[Test]
+    public function a_server_slow_to_greet_is_waited_for_as_long_as_the_caller_says(): void
+    {
+        $said = '';
+        $this->inAWorker(function () use (&$said): void {
+            $over = new Channel(1);
+            $door = $this->door(static function (mixed $came, mixed $nats) use ($over): void {
+                Coroutine::sleep(1.3);
+                while ($over->isEmpty()) {
+                    $read = array_filter([$came, $nats], is_resource(...));
+                    $write = $except = null;
+                    if ((int) stream_select($read, $write, $except, 0, 100_000) > 0) {
+                        foreach ($read as $from) {
+                            fwrite($from === $came ? $nats : $came, (string) fread($from, 65_536));
+                        }
+                    }
+                }
+            });
+            $said = (new NatsClient(new ClusterConfig(id: 'worker', url: $door)))->request('$JS.API.INFO', '', 5.0);
+            $over->push(true);
+        });
+
+        self::assertStringContainsString('io.nats.jetstream.api.v1.account_info_response', $said);
+    }
+
+    /** @param \Closure(string): mixed $does */
+    #[Test]
+    #[DataProvider('whatFails')]
+    public function a_connection_the_other_side_gave_up_is_closed_here_too(\Closure $does): void
+    {
+        $said = [];
+        $this->inAWorker(function () use ($does, &$said): void {
+            $door = $this->door(static function (mixed $came, mixed $nats): void {
+                fwrite($came, (string) fread($nats, 65_536)); // the greeting
+                stream_socket_shutdown($came, STREAM_SHUT_RDWR);
+            });
+            $open = self::openSockets();
+            try {
+                $does($door);
+            } catch (\Throwable $e) {
+                $said['failed'] = $e->getMessage();
+            }
+            Coroutine::sleep(0.05);
+            $said['left open'] = array_values(array_diff(self::openSockets(), $open));
+        });
+
+        self::assertSame(['failed' => 'Error sending data', 'left open' => []], $said);
+    }
+
+    /** @return iterable<string, array{\Closure(string): mixed}> */
+    public static function whatFails(): iterable
+    {
+        $client = static fn (string $url): NatsClient => new NatsClient(new ClusterConfig(id: 'worker', url: $url));
+        yield 'a question on a connection of its own' => [static fn (string $url): string => $client($url)->request('test.nobody', 'x', 0.5)];
+        yield 'a message on the connection of the worker' => [static fn (string $url): int => $client($url)->jetStreamPublish('test.nobody', 'x')];
+        yield 'a word that a job goes on' => [static function (string $url): void {
+            InProgressAck::sender(['host' => '127.0.0.1', 'port' => (int) parse_url($url, PHP_URL_PORT), 'reconnect' => false], 'test.nobody')();
+        }];
+    }
+
+    #[Test]
     public function an_acknowledgement_waits_for_its_turn_too(): void
     {
         $said = [];
@@ -310,12 +372,30 @@ final class NatsClientInAWorkerTest extends TestCase
         self::assertSame([ConnectionBusyException::class, 'it has its age'], $said);
     }
 
-    /** @return list<string> */
+    /** @return non-empty-list<string> */
     private static function openSockets(): array
     {
         $links = array_map(static fn (string $fd): string => is_link($fd) ? (string) readlink($fd) : '', glob('/proc/self/fd/*') ?: []);
+        $sockets = array_values(array_filter($links, static fn (string $link): bool => str_starts_with($link, 'socket:')));
 
-        return array_values(array_filter($links, static fn (string $link): bool => str_starts_with($link, 'socket:')));
+        return $sockets !== [] ? $sockets : throw new \LogicException('Not one socket: this system does not list them in /proc/self/fd.');
+    }
+
+    /** @param \Closure(resource, resource): void $does with the one who came and the real NATS; both are closed after it */
+    private function door(\Closure $does): string
+    {
+        $listens = stream_socket_server('tcp://127.0.0.1:0');
+        // Here, not in the coroutine: the first look for a name leaves Swoole's own sockets open.
+        $nats = stream_socket_client(str_replace('nats://', 'tcp://', $this->url), timeout: 2.0);
+        assert($listens !== false && $nats !== false);
+        Coroutine::create(static function () use ($listens, $nats, $does): void {
+            $came = stream_socket_accept($listens, 5.0);
+            assert($came !== false);
+            $does($came, $nats);
+            array_map(fclose(...), [$came, $nats, $listens]);
+        });
+
+        return 'nats://' . stream_socket_get_name($listens, false);
     }
 
     private function client(): NatsClient

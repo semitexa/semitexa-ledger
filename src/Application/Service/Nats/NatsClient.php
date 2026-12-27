@@ -113,10 +113,8 @@ final class NatsClient
         $stale = $this->client;
         $this->client = null;
 
-        try {
-            $stale?->disconnect();
-        } catch (\Throwable) {
-            // A dead socket cannot be closed cleanly; it is dropped either way.
+        if ($stale !== null) {
+            Question::hangUp($stale);
         }
     }
 

@@ -26,8 +26,11 @@ final class Question
         $usual = $client->configuration->timeout;
         // Opened here if need be: a connection keeps the timeout it was opened with.
         $client->setTimeout($usual);
+        if (($left = $until - microtime(true)) <= 0) {
+            throw self::late($subject, $timeoutSeconds); // not asked: a command would be done, and the caller told that it was not
+        }
         try {
-            $client->configuration->timeout = $timeoutSeconds;
+            $client->configuration->timeout = $left;
             // The library passes the answer as a Payload, not a string.
             $client->request($subject, $question, static function (Payload|string $answer) use (&$answers): void {
                 $answers[] = $answer instanceof Payload ? $answer->body : $answer;
@@ -40,7 +43,12 @@ final class Question
             $client->configuration->timeout = $usual;
         }
 
-        return $answers[0] ?? throw new \RuntimeException("NATS request to '{$subject}' timed out after {$timeoutSeconds}s");
+        return $answers[0] ?? throw self::late($subject, $timeoutSeconds);
+    }
+
+    private static function late(string $subject, float $timeoutSeconds): \RuntimeException
+    {
+        return new \RuntimeException("NATS request to '{$subject}' timed out after {$timeoutSeconds}s");
     }
 
     /**
@@ -53,15 +61,26 @@ final class Question
     {
         // 'tls' is an array of stream-context options, which Configuration accepts though its docblock types only scalars.
         /** @phpstan-ignore argument.type */
-        $client = new Client(new Configuration($options));
+        $client = new Client(new Configuration(['timeout' => $timeoutSeconds] + $options)); // a server may be slow to greet, too
         try {
             return self::ask($client, $subject, $question, $timeoutSeconds);
         } finally {
-            try {
-                $client->disconnect();
-            } catch (\Throwable) {
-                // Dropped either way.
-            }
+            self::hangUp($client);
+        }
+    }
+
+    /**
+     * Not the library's disconnect(): it takes subscriptions back first, and when that cannot be sent the socket is not
+     * closed. The client and its connection hold each other, so it stayed open until PHP looked for such pairs.
+     */
+    public static function hangUp(Client $client): void
+    {
+        $connection = $client->connection;
+        $client->connection = null;
+        try {
+            $connection?->close();
+        } catch (\Throwable) {
+            // It was closed already.
         }
     }
 }
