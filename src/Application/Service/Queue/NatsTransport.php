@@ -9,6 +9,7 @@ use Semitexa\Core\Log\StaticLoggerBridge;
 use Semitexa\Core\Queue\DelayedQueueTransportInterface;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
 use Semitexa\Ledger\Application\Service\Nats\ConnectionBusyException;
+use Semitexa\Ledger\Application\Service\Nats\ConsumerGoneException;
 use Semitexa\Ledger\Application\Service\Nats\MessageTooLargeException;
 use Semitexa\Ledger\Application\Service\Nats\PulledMessage;
 use Semitexa\Ledger\Application\Service\Nats\StreamMaxAge;
@@ -190,6 +191,13 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
                 consumerName: $consumerName,
                 batchSize:    10,
             );
+        } catch (ConsumerGoneException $e) {
+            // The next batch makes them again: the worker used to go on asking, and got nothing until it was restarted.
+            $this->streamReady = false;
+            unset($this->consumerNames[$queueName]);
+            StaticLoggerBridge::warning('queue', 'NATS queue: what it reads from is gone and is made again', ['queue' => $queueName, 'error' => $e->getMessage()]);
+
+            return 0;
         } finally {
             restore_error_handler();
         }
@@ -542,7 +550,9 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
             // the stream setup or the send ('Error sending data'). Publishers
             // do not retry: media ingest logged the failure and left the
             // variant queued forever. The client has dropped such a socket: the
-            // second try, setup included, gets a fresh one.
+            // second try, setup included, gets a fresh one. A stream that is
+            // gone gives no answer either: it is looked for again.
+            $this->streamReady = false;
             $attempt();
         }
     }

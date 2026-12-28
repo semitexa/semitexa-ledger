@@ -21,6 +21,7 @@ use Semitexa\Ledger\Domain\Model\ClusterConfig;
  *
  * Run against a scripted NATS server in a forked child: it completes the
  * handshake, never delivers, and answers the PING the way each test names.
+ * A pull that hears nothing asks for its consumer after that; it is there.
  */
 final class NatsClientLivenessPingTest extends TestCase
 {
@@ -88,6 +89,16 @@ final class NatsClientLivenessPingTest extends TestCase
         self::assertNotSame($connection, $this->innerClientOrNull($client), 'the dead connection is dropped');
     }
 
+    /** Only "no such consumer" and "no such stream" say that it is gone: made again for any other, it could be a second one. */
+    #[Test]
+    public function an_error_of_another_kind_is_a_failure_and_not_a_consumer_that_is_gone(): void
+    {
+        $client = $this->clientDueForALivenessCheck('unavailable');
+
+        $this->expectExceptionObject(new \RuntimeException("NATS did not say whether it has the consumer 'C' on the stream 'S': JetStream system temporarily unavailable"));
+        $client->pullMessages('S', 'C', 10, 0.1);
+    }
+
     /** A connected client whose last sign of life is older than LIVENESS_AFTER, so its next empty pull pings. */
     private function clientDueForALivenessCheck(string $script): NatsClient
     {
@@ -124,8 +135,10 @@ final class NatsClientLivenessPingTest extends TestCase
      * PING (connect()) at once and the SECOND, the liveness check, by its
      * script (every later one at once):
      *  - 'stray': the pull's "408 Request Timeout" status frame, then the PONG;
-     *  - 'late':  the PONG after 1.3 s, past the client's 1 s read timeout;
-     *  - 'dead':  nothing, ever.
+     *  - 'late':  the PONG after 1.3 s, past the client's 1 s read timeout,
+     *             and the first word of the consumer as late as that;
+     *  - 'dead':  nothing, ever;
+     *  - 'unavailable': the PONG at once, and an error of JetStream instead of word of the consumer.
      */
     private function startScriptedNatsServer(string $script): int
     {
@@ -149,17 +162,26 @@ final class NatsClientLivenessPingTest extends TestCase
                 fwrite($conn, "INFO {}\r\n");
                 $subject = 'handler.none';
                 $sid = '0';
-                $pings = 0;
+                $pings = $asked = 0;
                 while (($line = fgets($conn)) !== false) {
                     $line = rtrim($line, "\r\n");
                     if (str_starts_with($line, 'SUB ')) {
                         [, $subject, $sid] = explode(' ', $line) + [2 => '0'];
                         continue;
                     }
+                    if (str_starts_with($line, 'PUB $JS.API.CONSUMER.INFO.S.C ') && $script !== 'dead') {
+                        usleep(++$asked === 1 && $script === 'late' ? 1_300_000 : 0);
+                        [, , $inbox] = explode(' ', $line) + [2 => ''];
+                        $says = $script === 'unavailable'
+                            ? '{"error":{"code":503,"err_code":10008,"description":"JetStream system temporarily unavailable"}}'
+                            : '{"name":"C"}';
+                        fwrite($conn, "MSG {$inbox} 0 " . strlen($says) . "\r\n{$says}\r\n");
+                        continue;
+                    }
                     if ($line !== 'PING') {
                         continue;
                     }
-                    if (++$pings !== 2) {
+                    if (++$pings !== 2 || $script === 'unavailable') {
                         fwrite($conn, "PONG\r\n");
                         continue;
                     }

@@ -352,6 +352,10 @@ final class NatsClient
         }
 
         $this->assertAlive($messages !== []);
+        if ($raw === []) {
+            // One that has nothing to give says so (408). Not a word: nobody serves it, or the word came late.
+            DurableConsumer::mustBeThere($this->client(), $streamName, $consumerName);
+        }
 
         return $messages;
     }

@@ -16,6 +16,12 @@ use Semitexa\Core\Log\StaticLoggerBridge;
  */
 final class DurableConsumer
 {
+    /** The server's error codes: no such consumer, no such stream. */
+    private const GONE = [10014, 10059];
+
+    /** Seconds to wait for word of a consumer: as long as {@see PingProbe} gives a busy server. */
+    private const PATIENCE = 3.0;
+
     /**
      * Create or resume a durable pull consumer on an existing stream.
      *
@@ -68,6 +74,28 @@ final class DurableConsumer
                 $maxDeliver,
             );
         }
+    }
+
+    /**
+     * Not the library's api(): it waits 1 s. An answer later than that would come during the next pull and end it, and
+     * what the server had sent there would stay unacknowledged until ack_wait. One that does not come at all is a
+     * failure: the caller drops the connection, and a late answer with it.
+     *
+     * @throws ConsumerGoneException when the server says that there is no such consumer, or no such stream
+     */
+    public static function mustBeThere(Client $client, string $streamName, string $consumerName): void
+    {
+        $answer = json_decode(Question::ask($client, "\$JS.API.CONSUMER.INFO.{$streamName}.{$consumerName}", '{}', self::PATIENCE), true);
+        $error = is_array($answer) ? $answer['error'] ?? null : [];
+        if ($error === null) {
+            return;
+        }
+        $code = is_array($error) ? $error['err_code'] ?? null : null;
+        $says = is_array($error) && is_string($error['description'] ?? null) ? $error['description'] : 'no word of why';
+
+        throw in_array($code, self::GONE, true)
+            ? new ConsumerGoneException("NATS has no consumer '{$consumerName}' on the stream '{$streamName}' any more: {$says}")
+            : new \RuntimeException("NATS did not say whether it has the consumer '{$consumerName}' on the stream '{$streamName}': {$says}");
     }
 
     /**
