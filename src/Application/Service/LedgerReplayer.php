@@ -90,22 +90,35 @@ final class LedgerReplayer
             // loop's try/catch.
             $this->stream->ensure($client);
 
-            $lastSeq = $this->getLastNatsSequence($consumerName, $clusterId);
+            // A consumer that is there keeps its place. One that has to be made starts at the first message, not after
+            // the position in consumer_state: the consumer lives as long as its stream, so that position may be of a
+            // stream that was lost, and the first events of the new one would never be read. What is known already
+            // is told by its event_id and only acknowledged.
+            if ($client->consumerState($this->stream->name, $consumerName) === null) {
+                $this->db->execute(
+                    'UPDATE consumer_state SET last_nats_sequence = 0 WHERE consumer_id = :consumer AND cluster_id = :cluster',
+                    ['consumer' => $consumerName, 'cluster' => $clusterId],
+                );
+            }
             $client->ensurePullConsumer(
                 streamName:    $this->stream->name,
                 consumerName:  $consumerName,
                 filterSubject: $this->stream->filterSubject(),
-                startSequence: $lastSeq > 0 ? $lastSeq + 1 : 0,
             );
             $this->consumerReady[$clusterId] = true;
         }
 
-        $messages = $client->pullMessages(
-            streamName:   $this->stream->name,
-            consumerName: $consumerName,
-            batchSize:    self::PULL_BATCH,
-            waitSeconds:  self::PULL_WAIT,
-        );
+        try {
+            $messages = $client->pullMessages(
+                streamName:   $this->stream->name,
+                consumerName: $consumerName,
+                batchSize:    self::PULL_BATCH,
+                waitSeconds:  self::PULL_WAIT,
+            );
+        } catch (\Throwable $e) {
+            unset($this->consumerReady[$clusterId]); // the next pull looks for the stream and the consumer again
+            throw $e;
+        }
 
         foreach ($messages as $msg) {
             $this->processMessage($msg, $clusterId);
@@ -129,7 +142,6 @@ final class LedgerReplayer
                 // standing by design. Raised in review of core#135.
                 StandingCoroutines::busy(fn (): int => $this->pullAndProcess($client, $clusterId));
             } catch (\Throwable $e) {
-                unset($this->consumerReady[$clusterId]);
                 $client->reconnect();
                 StaticLoggerBridge::error('ledger', 'Replayer pull failed', ['cluster' => $clusterId, 'error' => $e->getMessage()]);
                 \Swoole\Coroutine::sleep(self::ERROR_SLEEP);
@@ -355,17 +367,6 @@ final class LedgerReplayer
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
-
-    private function getLastNatsSequence(string $consumerName, string $clusterId): int
-    {
-        $row = $this->db->fetchOne(
-            'SELECT last_nats_sequence FROM consumer_state
-             WHERE consumer_id = :consumer AND cluster_id = :cluster',
-            ['consumer' => $consumerName, 'cluster' => $clusterId]
-        );
-
-        return $row !== null ? (int) $row['last_nats_sequence'] : 0;
-    }
 
     /**
      * The stream sequence comes from the delivery itself. It used to be read

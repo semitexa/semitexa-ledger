@@ -348,10 +348,15 @@ final class NatsClient
                 deliveryCount:  PulledMessage::deliveryCountFromReplyTo($msg->replyTo),
                 notBeforeMs:    (int) ($msg->payload->getHeader(PulledMessage::NOT_BEFORE_HEADER) ?? 0),
                 progress:       $msg->replyTo === null ? null : InProgressAck::sender($this->options, $msg->replyTo),
+                subject:        $msg->subject,
             );
         }
 
         $this->assertAlive($messages !== []);
+        if ($raw === []) {
+            // One that has nothing to give says so (408). Not a word: nobody serves it, or the word came late.
+            DurableConsumer::mustBeThere($this->client(), $streamName, $consumerName);
+        }
 
         return $messages;
     }

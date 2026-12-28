@@ -15,6 +15,7 @@ use Semitexa\Ledger\Application\Service\LedgerSchema;
 use Semitexa\Ledger\Application\Service\LedgerWriter;
 use Semitexa\Ledger\Application\Service\Nats\ClusterHealthTracker;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
+use Semitexa\Ledger\Application\Service\Nats\ConsumerGoneException;
 use Semitexa\Ledger\Application\Service\Nats\EventStream;
 use Semitexa\Ledger\Application\Service\Nats\NatsClient;
 use Semitexa\Ledger\Application\Service\OwnershipCache;
@@ -105,6 +106,54 @@ final class TwoNodeReplicationTest extends TestCase
         });
     }
 
+    /** Its position (3) was of the stream that was lost: read from there on, the events before the fourth were skipped. */
+    #[Test]
+    public function a_stream_made_again_is_read_from_its_first_event(): void
+    {
+        $this->inCoroutine(function (): void {
+            $a = $this->node('a');
+            $b = $this->node('b');
+            foreach (['p1', 'p2', 'p3'] as $id) {
+                $a->writer->append(ReplicationProbeRecorded::of($id, 'before'));
+            }
+            self::assertSame(3, $a->publisher->publishBatch());
+            $this->drain($b, until: fn (): bool => count($b->handler->applied) >= 3);
+
+            $this->client()->deleteStream($this->stream->name);
+            $this->stream->ensure($this->client());
+            $a->writer->append(ReplicationProbeRecorded::of('p4', 'after'));
+            self::assertSame(1, $a->publisher->publishBatch());
+
+            try {
+                $b->replayer->pullAndProcess($b->client, 'primary');
+                self::fail('the consumer was lost with its stream');
+            } catch (ConsumerGoneException) {
+            }
+            $this->drain($b, until: fn (): bool => count($b->handler->applied) >= 4);
+
+            self::assertSame(['p1', 'p2', 'p3', 'p4'], $b->handler->applied);
+            self::assertEquals(1, $b->db->fetchScalar('SELECT last_nats_sequence FROM consumer_state'), 'ledger:status names a place in the stream there is');
+        });
+    }
+
+    #[Test]
+    public function a_node_started_again_keeps_its_place(): void
+    {
+        $this->inCoroutine(function (): void {
+            $a = $this->node('a');
+            $b = $this->node('b');
+            $a->writer->append(ReplicationProbeRecorded::of('p1', 'before'));
+            $a->writer->append(ReplicationProbeRecorded::of('p2', 'before'));
+            self::assertSame(2, $a->publisher->publishBatch());
+            $this->drain($b, until: fn (): bool => count($b->handler->applied) >= 2);
+
+            (new \ReflectionProperty(LedgerReplayer::class, 'consumerReady'))->setValue($b->replayer, []); // as a new process has it
+
+            self::assertSame(0, $b->replayer->pullAndProcess($b->client, 'primary'), 'nothing is read twice');
+            self::assertEquals(2, $b->db->fetchScalar('SELECT last_nats_sequence FROM consumer_state'));
+        });
+    }
+
     #[Test]
     public function a_republished_event_is_deduplicated_by_the_stream(): void
     {
@@ -179,6 +228,7 @@ final class TwoNodeReplicationTest extends TestCase
 
     // -------------------------------------------------------------------------
 
+    /** @return object{nodeId: string, db: LedgerConnection, handler: RecordingReplayHandler, client: NatsClient, writer: LedgerWriter, publisher: LedgerPublisher, replayer: LedgerReplayer} */
     private function node(string $name): object
     {
         $nodeId = "it-{$name}-" . bin2hex(random_bytes(3));
@@ -228,6 +278,10 @@ final class TwoNodeReplicationTest extends TestCase
         };
     }
 
+    /**
+     * @param object{client: NatsClient, replayer: LedgerReplayer} $node
+     * @param \Closure(): bool $until
+     */
     private function drain(object $node, \Closure $until, float $seconds = 5.0): void
     {
         $deadline = microtime(true) + $seconds;

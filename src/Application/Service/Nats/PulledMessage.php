@@ -33,6 +33,8 @@ final class PulledMessage
         /** Unix ms before which the message is not to be handled; 0 = now. */
         public readonly int $notBeforeMs = 0,
         private readonly ?\Closure $progress = null,
+        /** What it was published to; '' when not known. */
+        public readonly string $subject = '',
     ) {}
 
     /**

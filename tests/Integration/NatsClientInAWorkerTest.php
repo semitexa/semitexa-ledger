@@ -6,11 +6,13 @@ namespace Semitexa\Ledger\Tests\Integration;
 
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Core\Environment;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
 use Semitexa\Ledger\Application\Service\Nats\ConnectionBusyException;
 use Semitexa\Ledger\Application\Service\Nats\ConnectionTurn;
+use Semitexa\Ledger\Application\Service\Nats\ConsumerGoneException;
 use Semitexa\Ledger\Application\Service\Nats\InProgressAck;
 use Semitexa\Ledger\Application\Service\Nats\NatsClient;
 use Semitexa\Ledger\Application\Service\Nats\StreamMaxAge;
@@ -242,21 +244,47 @@ final class NatsClientInAWorkerTest extends TestCase
             $over = new Channel(1);
             $door = $this->door(static function (mixed $came, mixed $nats) use ($over): void {
                 Coroutine::sleep(1.3);
-                while ($over->isEmpty()) {
-                    $read = array_filter([$came, $nats], is_resource(...));
-                    $write = $except = null;
-                    if ((int) stream_select($read, $write, $except, 0, 100_000) > 0) {
-                        foreach ($read as $from) {
-                            fwrite($from === $came ? $nats : $came, (string) fread($from, 65_536));
-                        }
-                    }
-                }
+                self::passOn($came, $nats, $over, static fn (): bool => true);
             });
             $said = (new NatsClient(new ClusterConfig(id: 'worker', url: $door)))->request('$JS.API.INFO', '', 5.0);
             $over->push(true);
         });
 
         self::assertStringContainsString('io.nats.jetstream.api.v1.account_info_response', $said);
+    }
+
+    /** An idle consumer says that it has nothing (408). When that word is lost, the consumer is asked for: it is there. */
+    #[Test]
+    #[TestWith([false, []])]
+    #[TestWith([true, 'the connection failed'])]
+    public function a_pull_that_hears_nothing_asks_whether_its_consumer_is_there(bool $hangsUp, mixed $brings): void
+    {
+        $brought = null;
+        $this->inAWorker(function () use ($hangsUp, &$brought): void {
+            $over = new Channel(1);
+            $client = $this->client();
+            $client->deleteStream(self::STREAM);
+            $client->ensureStream(self::STREAM, ['subjects' => ['test.in-a-worker.>'], 'storage' => 'memory']);
+            $client->createPullConsumerIfAbsent(self::STREAM, 'one', 'test.in-a-worker.>', 30.0, 5);
+            $door = $this->door(static function (mixed $came, mixed $nats) use ($over, $hangsUp): void {
+                self::passOn($came, $nats, $over, static fn (string $said): ?bool => match (true) {
+                    str_contains($said, 'NATS/1.0 408') => false,
+                    $hangsUp && str_contains($said, 'CONSUMER.INFO') => null,
+                    default => true,
+                });
+            });
+            try {
+                $brought = (new NatsClient(new ClusterConfig(id: 'worker', url: $door)))->pullMessages(self::STREAM, 'one', waitSeconds: 0.1);
+            } catch (ConsumerGoneException) {
+                $brought = 'it is gone';
+            } catch (\Throwable) {
+                $brought = 'the connection failed';
+            }
+            $over->push(true);
+            $client->deleteStream(self::STREAM);
+        });
+
+        self::assertSame($brings, $brought);
     }
 
     /** @param \Closure(string): mixed $does */
@@ -396,6 +424,31 @@ final class NatsClientInAWorkerTest extends TestCase
         });
 
         return 'nats://' . stream_socket_get_name($listens, false);
+    }
+
+    /**
+     * @param resource $came
+     * @param resource $nats
+     * @param \Closure(string): ?bool $lets false = what was said is lost, null = the door is shut
+     */
+    private static function passOn(mixed $came, mixed $nats, Channel $over, \Closure $lets): void
+    {
+        while ($over->isEmpty()) {
+            $read = [$came, $nats];
+            $write = $except = null;
+            if ((int) stream_select($read, $write, $except, 0, 100_000) > 0) {
+                foreach ($read as $from) {
+                    $said = (string) fread($from, 65_536);
+                    $passes = $lets($said);
+                    if ($passes === null || $said === '') {
+                        return;
+                    }
+                    if ($passes) {
+                        fwrite($from === $came ? $nats : $came, $said);
+                    }
+                }
+            }
+        }
     }
 
     private function client(): NatsClient
