@@ -5,7 +5,7 @@ Changes to `semitexa/ledger` that a consuming application can notice. Sections a
 next release tag. This file is machine-read by `update:changelog` and the OS
 "What's new" surface — keep entries short and operator-facing.
 
-## Unreleased
+## 2026.12.28.2123 — 2026-12-28
 
 ### Fixed
 - NATS queue: after its stream was lost (a NATS container made anew without its
