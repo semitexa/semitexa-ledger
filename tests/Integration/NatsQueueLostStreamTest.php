@@ -25,21 +25,27 @@ final class NatsQueueLostStreamTest extends TestCase
     /** @var list<string> */
     private array $done = [];
 
+    /** @var list<string> the queue and the warning */
+    private array $warned = [];
+
+    private ?LoggerInterface $loggerBefore = null;
+
     protected function setUp(): void
     {
         $this->nats = new NatsClient($this->primary());
         $this->nats->deleteStream(self::STREAM);
-        $log = $this->createMock(LoggerInterface::class);
-        $log->expects(self::once())->method('warning')->with(
-            self::stringContains('is gone and is made again'),
-            self::callback(static fn (array $context): bool => $context['queue'] === 'mail' && is_string($context['error']) && str_contains($context['error'], self::STREAM)),
-        );
+        $logger = (new \ReflectionProperty(StaticLoggerBridge::class, 'logger'))->getValue();
+        $this->loggerBefore = $logger instanceof LoggerInterface ? $logger : null;
+        $log = $this->createStub(LoggerInterface::class);
+        $log->method('warning')->willReturnCallback(function (string $message, array $context): void {
+            $this->warned[] = json_encode([$context['queue'] ?? null, $message, $context['error'] ?? $context['subject'] ?? null], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        });
         StaticLoggerBridge::set($log);
     }
 
     protected function tearDown(): void
     {
-        StaticLoggerBridge::reset();
+        $this->loggerBefore === null ? StaticLoggerBridge::reset() : StaticLoggerBridge::set($this->loggerBefore);
         $this->nats->deleteStream(self::STREAM);
     }
 
@@ -56,7 +62,8 @@ final class NatsQueueLostStreamTest extends TestCase
         $took[] = $this->batch($worker);
 
         self::assertSame([1, 0, 1], $took, 'the second finds its consumer gone, the third has one again');
-        self::assertSame(['before', 'after'], $this->done);
+        self::assertSame(['mail: before', 'mail: after'], $this->done);
+        $this->assertSaidOnce('mail');
     }
 
     #[Test]
@@ -75,14 +82,71 @@ final class NatsQueueLostStreamTest extends TestCase
         $took[] = $this->batch($worker);
 
         self::assertSame([1, 0, 0, 1], $took);
-        self::assertSame(['before', 'after'], $this->done);
+        self::assertSame(['mail: before', 'mail: after'], $this->done);
         self::assertLessThan(2.0, $waited, 'the stream was there again: nobody had to find out that it is not');
+        $this->assertSaidOnce('mail');
     }
 
-    private function batch(NatsTransport $queue): int
+    /** "Mail" and "mail" map to one consumer name: after the loss it goes to whichever worker asks first. */
+    #[Test]
+    public function a_worker_whose_consumer_another_queue_made_again_does_not_run_that_queues_jobs(): void
     {
-        return $queue->consumeBatch('mail', function (string $job): void {
-            $this->done[] = $job;
+        [$capital, $small] = [$this->queue(), $this->queue()];
+        $capital->publish('Mail', 'Mail 1');
+        $capital->publish('mail', 'mail 1');
+        $took = [$this->batch($capital, 'Mail'), $this->batch($small, 'mail')];
+
+        $this->nats->deleteStream(self::STREAM);
+        $took[] = $this->batch($small, 'mail');
+        $took[] = $this->batch($small, 'mail');
+        $capital->publish('Mail', 'Mail 2');
+        $capital->publish('mail', 'mail 2');
+        $took[] = $this->batch($capital, 'Mail');
+        self::assertSame(['Mail: Mail 1', 'mail: mail 1'], $this->done, 'it got the job of the other queue and gave it back');
+        $took[] = $this->batch($capital, 'Mail');
+        $took[] = $this->batch($small, 'mail');
+
+        self::assertSame([1, 1, 0, 0, 0, 1, 1], $took);
+        self::assertSame(['Mail: Mail 1', 'mail: mail 1', 'Mail: Mail 2', 'mail: mail 2'], $this->done);
+        self::assertCount(2, $this->warned);
+        self::assertStringContainsString('its consumer is another queue', $this->warned[1]);
+        self::assertStringContainsString('test.lost-stream.mail', $this->warned[1]);
+    }
+
+    #[Test]
+    public function a_job_given_back_on_its_last_delivery_is_stored_again(): void
+    {
+        [$capital, $small] = [$this->queue(), $this->queue()];
+        $capital->publish('Mail', 'Mail 1');
+        $this->batch($capital, 'Mail');
+        $this->nats->deleteStream(self::STREAM);
+        $this->batch($small, 'mail');
+        $capital->publish('mail', 'fails four times');
+        $deliveries = 0;
+        for ($i = 0; $i < 4; $i++) {
+            $deliveries += $small->consumeBatch('mail', static function (): void {
+                throw new \RuntimeException('not now');
+            });
+        }
+
+        $took = [$this->batch($capital, 'Mail'), $this->batch($small, 'mail')];
+
+        self::assertSame(4, $deliveries);
+        self::assertSame([0, 1], $took);
+        self::assertSame(['Mail: Mail 1', 'mail: fails four times'], $this->done);
+    }
+
+    private function assertSaidOnce(string $queue): void
+    {
+        self::assertCount(1, $this->warned);
+        self::assertStringStartsWith('["' . $queue . '","NATS queue: what it reads from is gone and is made again"', $this->warned[0]);
+        self::assertStringContainsString(self::STREAM, $this->warned[0]);
+    }
+
+    private function batch(NatsTransport $worker, string $queue = 'mail'): int
+    {
+        return $worker->consumeBatch($queue, function (string $job) use ($queue): void {
+            $this->done[] = "{$queue}: {$job}";
         });
     }
 
@@ -91,7 +155,7 @@ final class NatsQueueLostStreamTest extends TestCase
         $clusters = new ClusterRegistry();
         $clusters->add($this->primary());
 
-        return new NatsTransport($clusters, stream: self::STREAM, subjectPrefix: 'test.lost-stream.');
+        return new NatsTransport($clusters, retryDelaySeconds: 0.0, stream: self::STREAM, subjectPrefix: 'test.lost-stream.');
     }
 
     private function primary(): ClusterConfig

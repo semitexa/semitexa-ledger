@@ -53,8 +53,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     /** Cleared by stop() to end consume() after the current batch. */
     private bool $running = true;
 
-    /** @var array<string, string> queue name => the consumer it is read through */
-    private array $consumerNames = [];
+    private readonly QueueConsumers $consumers;
 
     private readonly string $stream;
     private readonly string $subjectPrefix;
@@ -74,6 +73,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     ) {
         $this->stream = self::streamName($stream ?? Environment::getEnvValue('NATS_QUEUE_STREAM'));
         $this->subjectPrefix = self::subjectPrefix($subjectPrefix ?? Environment::getEnvValue('NATS_QUEUE_SUBJECT_PREFIX'));
+        $this->consumers = new QueueConsumers($this->stream, $ackWaitSeconds, self::MAX_DELIVER);
     }
 
     /** A JetStream stream name: letters, digits, "_" and "-". Empty is the default. */
@@ -170,7 +170,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         $this->ensureQueueStream();
         $subject      = $this->subjectPrefix . $queueName;
         $client       = $this->primaryClient();
-        $consumerName = $this->consumerFor($client, $queueName, $subject);
+        $consumerName = $this->consumers->nameFor($client, $queueName, $subject);
 
         // A stop signal (QueueStopSignals) landing while the library waits in
         // stream_select() makes it return false, which the library takes as
@@ -194,12 +194,16 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         } catch (ConsumerGoneException $e) {
             // The next batch makes them again: the worker used to go on asking, and got nothing until it was restarted.
             $this->streamReady = false;
-            unset($this->consumerNames[$queueName]);
+            $this->consumers->forget($queueName);
             StaticLoggerBridge::warning('queue', 'NATS queue: what it reads from is gone and is made again', ['queue' => $queueName, 'error' => $e->getMessage()]);
 
             return 0;
         } finally {
             restore_error_handler();
+        }
+
+        if ($messages !== [] && $messages[0]->subject !== $subject) {
+            return $this->giveBack($messages, $queueName, $consumerName);
         }
 
         foreach ($messages as $msg) {
@@ -232,6 +236,36 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         }
 
         return count($messages);
+    }
+
+    /**
+     * Another queue's jobs. Two queues can map to one consumer name ({@see QueueConsumers::nameFor()}): when the consumers were lost,
+     * the other one's worker may make that name again first, and this one still knows it as its own. A consumer has one
+     * subject, so the whole batch is the other queue's: it goes back at once, and this queue looks for its consumer anew.
+     * One on its last delivery is stored again instead: a nak there would be the end of it.
+     *
+     * @param non-empty-list<PulledMessage> $messages
+     */
+    private function giveBack(array $messages, string $queueName, string $consumerName): int
+    {
+        $this->consumers->forget($queueName);
+        foreach ($messages as $msg) {
+            if ($msg->deliveryCount < self::MAX_DELIVER) {
+                $this->settle(static fn () => $msg->nak(0.0), 'nak', $queueName);
+                continue;
+            }
+            $this->publishOnce($msg->subject, $msg->body, ['Nats-Msg-Id' => 'q-' . bin2hex(random_bytes(16))]
+                + ($msg->notBeforeMs > 0 ? [PulledMessage::NOT_BEFORE_HEADER => (string) $msg->notBeforeMs] : []));
+            $this->settle(static fn () => $msg->ack(), 'ack', $queueName);
+        }
+        StaticLoggerBridge::warning('queue', 'NATS queue: its consumer is another queue\'s now, its jobs go back', [
+            'queue'            => $queueName,
+            'consumer'         => $consumerName,
+            'subject'          => $messages[0]->subject,
+            'stream_sequences' => array_map(static fn (PulledMessage $msg): int => $msg->streamSequence, $messages),
+        ]);
+
+        return 0;
     }
 
     /**
@@ -343,7 +377,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
      * The name a queue's durable consumer is looked for under first: the queue
      * name mapped onto [a-z0-9-], as every queue's consumer has always been
      * named. The mapping can join two queues (Mail and mail, media.thumbs and
-     * media-thumbs); {@see consumerFor()} then gives the second one
+     * media-thumbs); {@see QueueConsumers::nameFor()} then gives the second one
      * {@see ownConsumerName()}.
      */
     public static function consumerName(string $queueName): string
@@ -358,63 +392,6 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     public static function ownConsumerName(string $queueName): string
     {
         return self::consumerName($queueName) . '_' . substr(hash('sha256', $queueName), 0, 12);
-    }
-
-    /**
-     * The consumer this queue is read through. A consumer keeps the subject it
-     * was made with, so when the mapped name holds another queue's subject,
-     * reading through it took that queue's jobs and left this one's unread:
-     * the queue then uses its own name instead. A consumer that is this
-     * queue's own keeps its name and its place, whatever other queues do, and
-     * nothing is ever moved or deleted here. A name that is free is created
-     * only if it still is ({@see NatsClient::createPullConsumerIfAbsent()}), so
-     * two queues' workers that reach it at once cannot share it.
-     *
-     * The choice holds as long as the consumers do: delete the one under the
-     * mapped name, and the next queue to start takes it from the stream's
-     * first message, while the queue that had it moves to its own name and
-     * starts there too. Both then run their jobs again.
-     */
-    private function consumerFor(\Semitexa\Ledger\Application\Service\Nats\NatsClient $client, string $queueName, string $subject): string
-    {
-        if (isset($this->consumerNames[$queueName])) {
-            return $this->consumerNames[$queueName];
-        }
-
-        foreach ([self::consumerName($queueName), self::ownConsumerName($queueName)] as $candidate) {
-            $state = $client->consumerState($this->stream, $candidate);
-            if ($state === null) {
-                if (!$client->createPullConsumerIfAbsent($this->stream, $candidate, $subject, $this->ackWaitSeconds, self::MAX_DELIVER)) {
-                    continue;
-                }
-            } elseif ($state['filterSubject'] !== $subject) {
-                continue;
-            } else {
-                // Ours already: same subject, so this only brings its settings up to date.
-                $client->ensurePullConsumer(
-                    streamName:     $this->stream,
-                    consumerName:   $candidate,
-                    filterSubject:  $subject,
-                    ackWaitSeconds: $this->ackWaitSeconds,
-                    maxDeliver:     self::MAX_DELIVER,
-                );
-            }
-            if ($candidate !== self::consumerName($queueName)) {
-                StaticLoggerBridge::info('queue', 'NATS queue reads through a consumer of its own: its mapped name belongs to another queue', [
-                    'queue'    => $queueName,
-                    'consumer' => $candidate,
-                ]);
-            }
-
-            return $this->consumerNames[$queueName] = $candidate;
-        }
-
-        throw new \RuntimeException(sprintf(
-            "NATS consumers '%s' and '%s' both read another subject than '%s': delete or rename the one that is not a queue's.",
-            self::consumerName($queueName),
-            self::ownConsumerName($queueName),
-            $subject,
-        ));
     }
 
     /** Messages no worker has taken yet: the queue's consumer backlog (0 before any worker read it). */

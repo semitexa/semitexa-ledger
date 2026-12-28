@@ -13,6 +13,9 @@ next release tag. This file is machine-read by `update:changelog` and the OS
   and `queue:work` got no job, until both were restarted. The next job published
   makes the stream again, and the worker its consumer. The jobs that were in the
   lost stream are lost with it: give NATS a volume to keep them.
+- Events between nodes: a stream made again after a loss is read from its first
+  event. A node read on from the position it had in the lost one and skipped the
+  events before it.
 
 ## 2026.12.27.0436 — 2026-12-27
 

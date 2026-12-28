@@ -348,6 +348,7 @@ final class NatsClient
                 deliveryCount:  PulledMessage::deliveryCountFromReplyTo($msg->replyTo),
                 notBeforeMs:    (int) ($msg->payload->getHeader(PulledMessage::NOT_BEFORE_HEADER) ?? 0),
                 progress:       $msg->replyTo === null ? null : InProgressAck::sender($this->options, $msg->replyTo),
+                subject:        $msg->subject,
             );
         }
 
