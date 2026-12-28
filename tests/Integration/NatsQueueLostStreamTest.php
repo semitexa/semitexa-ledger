@@ -28,6 +28,9 @@ final class NatsQueueLostStreamTest extends TestCase
     /** @var list<string> the queue and the warning */
     private array $warned = [];
 
+    /** @var list<array{string, mixed, mixed}> the message, the subject and the number in the stream */
+    private array $errors = [];
+
     private ?LoggerInterface $loggerBefore = null;
 
     protected function setUp(): void
@@ -39,6 +42,9 @@ final class NatsQueueLostStreamTest extends TestCase
         $log = $this->createStub(LoggerInterface::class);
         $log->method('warning')->willReturnCallback(function (string $message, array $context): void {
             $this->warned[] = json_encode([$context['queue'] ?? null, $message, $context['error'] ?? $context['subject'] ?? null], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        });
+        $log->method('error')->willReturnCallback(function (string $message, array $context): void {
+            $this->errors[] = [$message, $context['subject'] ?? null, $context['stream_sequence'] ?? null];
         });
         StaticLoggerBridge::set($log);
     }
@@ -113,8 +119,9 @@ final class NatsQueueLostStreamTest extends TestCase
         self::assertStringContainsString('test.lost-stream.mail', $this->warned[1]);
     }
 
+    /** The other queue's worker tells of it as of any job that ends: the stream still holds it under that number. */
     #[Test]
-    public function a_job_given_back_on_its_last_delivery_is_stored_again(): void
+    public function a_job_that_ends_with_another_queues_worker_is_named_in_the_log(): void
     {
         [$capital, $small] = [$this->queue(), $this->queue()];
         $capital->publish('Mail', 'Mail 1');
@@ -132,8 +139,29 @@ final class NatsQueueLostStreamTest extends TestCase
         $took = [$this->batch($capital, 'Mail'), $this->batch($small, 'mail')];
 
         self::assertSame(4, $deliveries);
-        self::assertSame([0, 1], $took);
-        self::assertSame(['Mail: Mail 1', 'mail: fails four times'], $this->done);
+        self::assertSame([0, 0], $took);
+        self::assertSame(['Mail: Mail 1'], $this->done);
+        self::assertSame(['NATS queue job dropped after 5 attempts, the last one given to another queue\'s worker', 'test.lost-stream.mail', 1], $this->errors[4] ?? null, 'after its four failures');
+    }
+
+    /** Review, ledger#35: the mark named a letter by its number, and in the new stream that number is another letter's. */
+    #[Test]
+    public function what_is_said_of_a_dead_letter_makes_no_stream(): void
+    {
+        $web = $this->queue();
+        $web->publish('mail.failed', 'a letter');
+        $this->nats->deleteStream(self::STREAM);
+
+        $kept = true;
+        try {
+            (new \ReflectionMethod($web, 'markHandled'))->invoke($web, 'mail', 1);
+        } catch (\Throwable) {
+            $kept = false;
+        }
+
+        self::assertFalse($kept, 'there is no stream to keep it');
+        $web->publish('mail.failed', 'another letter');
+        self::assertCount(1, $web->deadLetters('mail'));
     }
 
     private function assertSaidOnce(string $queue): void

@@ -242,7 +242,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
      * Another queue's jobs. Two queues can map to one consumer name ({@see QueueConsumers::nameFor()}): when the consumers were lost,
      * the other one's worker may make that name again first, and this one still knows it as its own. A consumer has one
      * subject, so the whole batch is the other queue's: it goes back at once, and this queue looks for its consumer anew.
-     * One on its last delivery is stored again instead: a nak there would be the end of it.
+     * One on its last delivery has failed on all before it, and ends here without that last try: logged as any that ends.
      *
      * @param non-empty-list<PulledMessage> $messages
      */
@@ -250,13 +250,14 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     {
         $this->consumers->forget($queueName);
         foreach ($messages as $msg) {
-            if ($msg->deliveryCount < self::MAX_DELIVER) {
-                $this->settle(static fn () => $msg->nak(0.0), 'nak', $queueName);
-                continue;
+            $this->settle(static fn () => $msg->nak(0.0), 'nak', $queueName);
+            if ($msg->deliveryCount >= self::MAX_DELIVER) {
+                StaticLoggerBridge::error('queue', sprintf('NATS queue job dropped after %d attempts, the last one given to another queue\'s worker', self::MAX_DELIVER), [
+                    'subject'         => $msg->subject,
+                    'stream_sequence' => $msg->streamSequence,
+                    'body_bytes'      => strlen($msg->body),
+                ]);
             }
-            $this->publishOnce($msg->subject, $msg->body, ['Nats-Msg-Id' => 'q-' . bin2hex(random_bytes(16))]
-                + ($msg->notBeforeMs > 0 ? [PulledMessage::NOT_BEFORE_HEADER => (string) $msg->notBeforeMs] : []));
-            $this->settle(static fn () => $msg->ack(), 'ack', $queueName);
         }
         StaticLoggerBridge::warning('queue', 'NATS queue: its consumer is another queue\'s now, its jobs go back', [
             'queue'            => $queueName,
@@ -481,7 +482,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
             return false;
         }
         $retry = \Semitexa\Core\Queue\DeadLetter::fromStored($id, $queue, $message['data'])->retryPayload();
-        $this->publishOnce($this->subjectPrefix . $queue, $retry, ['Nats-Msg-Id' => "dlq-retry-{$message['seq']}"]);
+        $this->publishOnce($this->subjectPrefix . $queue, $retry, ['Nats-Msg-Id' => "dlq-retry-{$message['seq']}"], ofALetter: true);
         // Queued, but still listed: the operator saw the raw error, took the
         // retry for failed, and ran it again; past JetStream's duplicate
         // window that queued the job a second time.
@@ -507,11 +508,14 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
 
     private function markHandled(string $queue, int $seq): void
     {
-        $this->publishOnce($this->subjectPrefix . $queue . '.failed.handled', (string) $seq, ['Nats-Msg-Id' => "dlq-done-{$seq}"]);
+        $this->publishOnce($this->subjectPrefix . $queue . '.failed.handled', (string) $seq, ['Nats-Msg-Id' => "dlq-done-{$seq}"], ofALetter: true);
     }
 
-    /** @param array<string, string> $headers with the Nats-Msg-Id that makes one message of both attempts */
-    private function publishOnce(string $subject, string $payload, array $headers): void
+    /**
+     * @param array<string, string> $headers with the Nats-Msg-Id that makes one message of both attempts
+     * @param bool $ofALetter it speaks of a letter by its sequence: in a stream made again that is another letter's, so none is made for it
+     */
+    private function publishOnce(string $subject, string $payload, array $headers, bool $ofALetter = false): void
     {
         $attempt = function () use ($subject, $payload, $headers): void {
             $this->ensureQueueStream();
@@ -529,7 +533,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
             // variant queued forever. The client has dropped such a socket: the
             // second try, setup included, gets a fresh one. A stream that is
             // gone gives no answer either: it is looked for again.
-            $this->streamReady = false;
+            $this->streamReady = $this->streamReady && $ofALetter;
             $attempt();
         }
     }
