@@ -271,6 +271,8 @@ final class NatsQueuePositionTest extends TestCase
         self::assertTrue((new \ReflectionMethod(QueueConsumers::class, 'make'))->invoke(new QueueConsumers(new ClusterRegistry(), self::$stream, self::$prefix, 30.0, 5), $this->nats, 'mail', $consumer, self::$prefix . 'mail'));
 
         self::assertSame(0, $this->nats->consumerSetting(self::$stream, $consumer, 'opt_start_seq'), 'none: from the first job of this stream');
+        $this->batch($this->queue());
+        self::assertSame(['one', 'two', 'new one'], $this->done, 'and it brings the job that was there before it');
     }
 
     /**
