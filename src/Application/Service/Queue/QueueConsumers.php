@@ -74,14 +74,13 @@ final class QueueConsumers
 
         foreach ([NatsTransport::consumerName($queueName), NatsTransport::ownConsumerName($queueName)] as $candidate) {
             $state = $client->consumerState($this->stream, $candidate);
-            if ($state === null) {
-                $known = $this->position->known($client, $queueName);
-                if (!$client->createPullConsumerIfAbsent($this->stream, $candidate, $subject, $this->ackWaitSeconds, $this->maxDeliver, $known['since'] ?? null)) {
+            if ($state !== null && $state['filterSubject'] !== $subject) {
+                continue;
+            }
+            if ($state === null || $this->startsInAStreamThatIsGone($client, $candidate, $state['description'])) {
+                if (!$this->make($client, $queueName, $candidate, $subject)) {
                     continue;
                 }
-                $this->position->tell($client, $queueName, $candidate, $known['after'] ?? 0);
-            } elseif ($state['filterSubject'] !== $subject) {
-                continue;
             } else {
                 // Ours already: same subject, so this only brings its settings up to date.
                 $client->ensurePullConsumer(
@@ -108,5 +107,48 @@ final class QueueConsumers
             NatsTransport::ownConsumerName($queueName),
             $subject,
         ));
+    }
+
+    /** False when another queue took the name meanwhile. */
+    private function make(NatsClient $client, string $queueName, string $consumer, string $subject): bool
+    {
+        $maker = bin2hex(random_bytes(6));
+        $inscription = '';
+        // Of a stream made again between the two questions nothing is worked off yet: once more, from its first job.
+        foreach ([$this->position->known($client, $queueName), null] as $known) {
+            $ours = $client->createPullConsumerIfAbsent(
+                $this->stream,
+                $consumer,
+                $subject,
+                $this->ackWaitSeconds,
+                $this->maxDeliver,
+                startSequence: $known === null ? null : $known['after'] + 1,
+                description: QueuePosition::inscription($known, $maker),
+            );
+            if (!$ours) {
+                return false;
+            }
+            $inscription = $client->consumerState($this->stream, $consumer)['description'] ?? '';
+            if (!$this->startsInAStreamThatIsGone($client, $consumer, $inscription)) {
+                break;
+            }
+        }
+        // Of workers that start together one makes it, and one says so.
+        if (QueuePosition::isBy($maker, $inscription)) {
+            $this->position->tell($client, $queueName, $consumer, $known['after'] ?? 0);
+        }
+
+        return true;
+    }
+
+    /** Whether it did, and is taken away: every job of the stream that is there now has yet to be run. */
+    private function startsInAStreamThatIsGone(NatsClient $client, string $consumer, string $inscription): bool
+    {
+        if (!$this->position->isOfAnotherStream($client, $inscription)) {
+            return false;
+        }
+        $client->deleteConsumer($this->stream, $consumer);
+
+        return true;
     }
 }

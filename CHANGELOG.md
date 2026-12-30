@@ -5,6 +5,11 @@ Changes to `semitexa/ledger` that a consuming application can notice. Sections a
 next release tag. This file is machine-read by `update:changelog` and the OS
 "What's new" surface — keep entries short and operator-facing.
 
+## Unreleased
+
+### Fixed
+- NATS queue: a consumer made again could pass jobs over where the clock of the NATS server had been set back meanwhile. It starts at the number of a job now and not at a time. Of several workers that start together one says in the log that it made the consumer, not each.
+
 ## 2026.12.30.0435 — 2026-12-30
 
 ### Fixed

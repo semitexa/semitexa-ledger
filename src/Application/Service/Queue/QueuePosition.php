@@ -18,8 +18,8 @@ use Semitexa\Ledger\Application\Service\Nats\NatsClient;
  * finished after it are not told from those that are not, so they run again: a job is not lost for it.
  *
  * In the stream and nowhere else: a stream made again counts from 1, and what was said of the old one is gone with it.
- * It may be made again between any two questions asked here, so a note says of which one it is, and what a new consumer
- * starts from is a time.
+ * It may be made again between any two questions asked here, so a note says of which one it is, and so does a consumer
+ * that starts after a noted job.
  */
 final class QueuePosition
 {
@@ -113,10 +113,9 @@ final class QueuePosition
     }
 
     /**
-     * The last job known to be finished with every one before it, and when the first message after it was stored; null
-     * when nothing says so.
+     * The last job known to be finished with every one before it, and the stream it is of; null when nothing says so.
      *
-     * @return array{after: int, since: string}|null
+     * @return array{after: int, stream: string}|null
      */
     public function known(NatsClient $client, string $queueName): ?array
     {
@@ -126,11 +125,37 @@ final class QueuePosition
         if ($message === null || !is_array($note) || !is_int($note['after'] ?? null) || $note['after'] < 1 || $note['after'] >= $message['seq']) {
             return null;
         }
-        // So there is one after that job: the note itself, if no other.
-        $next = $client->streamMessage($this->stream, $note['after'] + 1, '>');
+        $madeAt = $this->madeAt($client);
 
-        // Asked last: the stream the note is of is still there, so both messages were read from that one.
-        return $next !== null && $this->madeAt($client) === ($note['stream'] ?? null) ? ['after' => $note['after'], 'since' => $next['time']] : null;
+        return $madeAt === ($note['stream'] ?? null) ? ['after' => $note['after'], 'stream' => $madeAt] : null;
+    }
+
+    /**
+     * What a consumer that starts after a noted job says of itself: which stream that job is of, and who made it.
+     *
+     * @param array{after: int, stream: string}|null $known
+     */
+    public static function inscription(?array $known, string $maker): string
+    {
+        return json_encode(['after' => $known['after'] ?? 0, 'stream' => $known['stream'] ?? '', 'by' => $maker], \JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * Whether a consumer starts at a number of the stream that was there before this one: the jobs up to it would never
+     * come. The stream was made again between the question how far the queue has come and the making of the consumer.
+     */
+    public function isOfAnotherStream(NatsClient $client, string $inscription): bool
+    {
+        $said = json_decode($inscription, true);
+
+        return is_array($said) && is_string($said['stream'] ?? null) && $said['stream'] !== '' && $said['stream'] !== $this->madeAt($client);
+    }
+
+    public static function isBy(string $maker, string $inscription): bool
+    {
+        $said = json_decode($inscription, true);
+
+        return is_array($said) && ($said['by'] ?? null) === $maker;
     }
 
     /** What the log says of a consumer that was made: how many jobs it goes over, and what is not known of them. */

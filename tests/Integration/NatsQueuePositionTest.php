@@ -12,6 +12,7 @@ use Semitexa\Core\Log\StaticLoggerBridge;
 use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
 use Semitexa\Ledger\Application\Service\Nats\NatsClient;
 use Semitexa\Ledger\Application\Service\Queue\NatsTransport;
+use Semitexa\Ledger\Application\Service\Queue\QueueConsumers;
 use Semitexa\Ledger\Application\Service\Queue\QueuePosition;
 use Semitexa\Ledger\Domain\Model\ClusterConfig;
 
@@ -250,10 +251,57 @@ final class NatsQueuePositionTest extends TestCase
 
         $this->nats->deleteStream(self::$stream);
         $this->publish('mail', 'new one', 'new two', 'new three');
-        self::assertTrue($this->nats->createPullConsumerIfAbsent(self::$stream, NatsTransport::consumerName('mail'), self::$prefix . 'mail', 30.0, 5, $known['since']));
+        self::assertTrue($this->nats->createPullConsumerIfAbsent(self::$stream, NatsTransport::consumerName('mail'), self::$prefix . 'mail', 30.0, 5, startSequence: $known['after'] + 1, description: QueuePosition::inscription($known, 'a worker that ended there')));
         $this->batch($this->queue());
 
         self::assertSame(['one', 'two', 'new one', 'new two', 'new three'], $this->done);
+    }
+
+    /** The same, met by a worker on its way to make the consumer: it asked for it, there was none, and now there is that one. */
+    #[Test]
+    public function a_worker_that_finds_such_a_consumer_as_it_makes_its_own_makes_another(): void
+    {
+        $this->work('mail', 'one', 'two');
+        $known = (new QueuePosition(self::$stream, self::$prefix))->known($this->nats, 'mail');
+        $this->nats->deleteStream(self::$stream);
+        $this->publish('mail', 'new one');
+        $consumer = NatsTransport::consumerName('mail');
+        self::assertTrue($this->nats->createPullConsumerIfAbsent(self::$stream, $consumer, self::$prefix . 'mail', 30.0, 5, startSequence: ($known['after'] ?? 0) + 1, description: QueuePosition::inscription($known, 'a worker that ended there')));
+
+        self::assertTrue((new \ReflectionMethod(QueueConsumers::class, 'make'))->invoke(new QueueConsumers(new ClusterRegistry(), self::$stream, self::$prefix, 30.0, 5), $this->nats, 'mail', $consumer, self::$prefix . 'mail'));
+
+        self::assertSame(0, $this->nats->consumerSetting(self::$stream, $consumer, 'opt_start_seq'), 'none: from the first job of this stream');
+        $this->batch($this->queue());
+        self::assertSame(['one', 'two', 'new one'], $this->done, 'and it brings the job that was there before it');
+    }
+
+    /**
+     * By its number and not by its time: NATS finds a time among its messages by the server's clock, and where that one
+     * was set back between two jobs, it found a later message and passed the jobs before it over.
+     */
+    #[Test]
+    public function a_consumer_made_again_starts_at_the_number_after_the_last_finished_job(): void
+    {
+        $this->work('mail', 'one', 'two', 'three');
+        $this->loseConsumerOf('mail');
+        $this->work('mail', 'four');
+
+        self::assertSame(['one', 'two', 'three', 'four'], $this->done);
+        self::assertSame(4, $this->nats->consumerSetting(self::$stream, NatsTransport::consumerName('mail'), 'opt_start_seq'));
+    }
+
+    /** Two workers that start together both find none. It is made once, and an operator reads of one loss, not of two. */
+    #[Test]
+    public function of_two_workers_that_start_together_one_says_that_it_made_the_consumer(): void
+    {
+        $this->publish('mail', 'one');
+        $make = new \ReflectionMethod(QueueConsumers::class, 'make');
+        foreach (['first', 'second'] as $worker) {
+            $consumers = new QueueConsumers(new ClusterRegistry(), self::$stream, self::$prefix, 30.0, 5);
+            self::assertTrue($make->invoke($consumers, $this->nats, 'mail', NatsTransport::consumerName('mail'), self::$prefix . 'mail'), "the {$worker} reads through it");
+        }
+
+        self::assertSame([['info', 0, 1]], $this->told);
     }
 
     /** The stream is made again under it, and its consumer by another worker, so nothing tells this one. */

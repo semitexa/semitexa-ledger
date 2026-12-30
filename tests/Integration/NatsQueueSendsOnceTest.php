@@ -16,38 +16,36 @@ final class NatsQueueSendsOnceTest extends TestCase
 {
     use RequiresNats;
 
-    private const STREAM = 'TEST_SENDS_ONCE';
-    private const SUBJECT = 'test.sends-once.mail';
 
     #[Test]
     public function a_job_a_retry_and_its_mark_carry_the_id_that_makes_one_of_two_tries(): void
     {
         $primary = new ClusterConfig(id: 'primary', url: self::reachableNatsUrl());
         $client = new NatsClient($primary);
-        $client->deleteStream(self::STREAM);
+        $client->deleteStream(self::ofThisRun('TEST_SENDS_ONCE'));
         $clusters = new ClusterRegistry();
         $clusters->add($primary);
         $clusters->connect();
-        $queue = new NatsTransport($clusters, stream: self::STREAM, subjectPrefix: 'test.sends-once.');
+        $queue = new NatsTransport($clusters, stream: self::ofThisRun('TEST_SENDS_ONCE'), subjectPrefix: self::ofThisRun('test.sends-once') . '.');
         try {
             $queue->publish('mail', '{"to":"anna"}');
-            $job = $this->idOfTheLast($client, self::SUBJECT);
-            $letter = $client->jetStreamPublish(self::SUBJECT . '.failed', '{}');
+            $job = $this->idOfTheLast($client, self::ofThisRun('test.sends-once') . '.mail');
+            $letter = $client->jetStreamPublish(self::ofThisRun('test.sends-once') . '.mail.failed', '{}');
 
             self::assertTrue($queue->retryDeadLetter('mail', (string) $letter));
             self::assertMatchesRegularExpression('/^q-[0-9a-f]{32}$/', $job);
             self::assertSame(
                 ["dlq-retry-{$letter}", "dlq-done-{$letter}"],
-                [$this->idOfTheLast($client, self::SUBJECT), $this->idOfTheLast($client, self::SUBJECT . '.failed.handled')],
+                [$this->idOfTheLast($client, self::ofThisRun('test.sends-once') . '.mail'), $this->idOfTheLast($client, self::ofThisRun('test.sends-once') . '.mail.failed.handled')],
             );
         } finally {
-            $client->deleteStream(self::STREAM);
+            $client->deleteStream(self::ofThisRun('TEST_SENDS_ONCE'));
         }
     }
 
     private function idOfTheLast(NatsClient $client, string $subject): string
     {
-        $answer = json_decode($client->request('$JS.API.STREAM.MSG.GET.' . self::STREAM, json_encode(['last_by_subj' => $subject], JSON_THROW_ON_ERROR), 2.0), true);
+        $answer = json_decode($client->request('$JS.API.STREAM.MSG.GET.' . self::ofThisRun('TEST_SENDS_ONCE'), json_encode(['last_by_subj' => $subject], JSON_THROW_ON_ERROR), 2.0), true);
         $headers = is_array($answer) && is_array($answer['message'] ?? null) && is_string($answer['message']['hdrs'] ?? null) ? $answer['message']['hdrs'] : '';
 
         return preg_match('/^Nats-Msg-Id: ?(\S+)/m', (string) base64_decode($headers, true), $id) === 1 ? $id[1] : 'none';
