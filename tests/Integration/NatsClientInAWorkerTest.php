@@ -38,6 +38,14 @@ final class NatsClientInAWorkerTest extends TestCase
         $this->url = self::reachableNatsUrl();
     }
 
+    /** A test that failed did not get to it, and no later run knows the name. */
+    protected function tearDown(): void
+    {
+        if (isset($this->url)) {
+            $this->client()->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
+        }
+    }
+
     #[Test]
     public function what_many_publish_at_once_is_stored_each_under_the_sequence_it_was_told(): void
     {
