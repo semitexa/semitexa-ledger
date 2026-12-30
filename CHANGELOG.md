@@ -10,11 +10,12 @@ next release tag. This file is machine-read by `update:changelog` and the OS
 ### Fixed
 - NATS queue: when only the consumer of a queue was deleted and its stream
   stayed, the consumer made again ran every job the stream keeps (14 days of
-  them) once more. A worker now notes in the stream, on `<queue>.position`, how
-  far the queue has been worked off, every ten seconds and when it stops, and a
-  consumer that is made goes on from there. The log says after which job, and
-  how many come after it: those of them that were finished since the note run
-  again.
+  them) once more. A worker now notes in the stream, on `$position.<queue>`, how
+  far the queue has been worked off: about every ten seconds while it works, and
+  when it stops. A consumer that is made goes on from there; the log says after
+  which job, and how many come after it. Those of them that were finished run
+  again: since the note, and after a job that failed or waits, as nothing past
+  it is noted. A queue whose own name begins with `$position.` is refused.
 
 ## 2026.12.28.2123 — 2026-12-28
 

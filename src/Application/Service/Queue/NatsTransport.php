@@ -11,6 +11,7 @@ use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
 use Semitexa\Ledger\Application\Service\Nats\ConnectionBusyException;
 use Semitexa\Ledger\Application\Service\Nats\ConsumerGoneException;
 use Semitexa\Ledger\Application\Service\Nats\MessageTooLargeException;
+use Semitexa\Ledger\Application\Service\Nats\NatsClient;
 use Semitexa\Ledger\Application\Service\Nats\PulledMessage;
 use Semitexa\Ledger\Application\Service\Nats\StreamMaxAge;
 use Semitexa\Orm\Application\Service\Queue\LeaseRenewal;
@@ -73,7 +74,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     ) {
         $this->stream = self::streamName($stream ?? Environment::getEnvValue('NATS_QUEUE_STREAM'));
         $this->subjectPrefix = self::subjectPrefix($subjectPrefix ?? Environment::getEnvValue('NATS_QUEUE_SUBJECT_PREFIX'));
-        $this->consumers = new QueueConsumers($this->stream, $this->subjectPrefix, $ackWaitSeconds, self::MAX_DELIVER);
+        $this->consumers = new QueueConsumers($clusters, $this->stream, $this->subjectPrefix, $ackWaitSeconds, self::MAX_DELIVER);
     }
 
     /** A JetStream stream name: letters, digits, "_" and "-". Empty is the default. */
@@ -130,6 +131,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     /** @param array<string, string> $extraHeaders */
     private function send(string $queueName, string $payload, array $extraHeaders): void
     {
+        QueuePosition::refuseItsOwnName($queueName);
         // One id for both attempts: JetStream drops a second copy with the
         // same Nats-Msg-Id inside its duplicate window, so a retry after a
         // send the server did store (an ack that timed out) cannot deliver a
@@ -150,7 +152,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
                 sleep(1);
             }
         }
-        $this->consumers->note($this->primaryClient(), $queueName, atOnce: true);
+        $this->consumers->note($queueName, atOnce: true);
     }
 
     /**
@@ -168,6 +170,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
      */
     public function consumeBatch(string $queueName, callable $callback): int
     {
+        QueuePosition::refuseItsOwnName($queueName);
         $this->ensureQueueStream();
         $subject      = $this->subjectPrefix . $queueName;
         $client       = $this->primaryClient();
@@ -234,8 +237,10 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
             }
 
             $this->handle($msg, $callback, $queueName);
+            // Not after the batch only: ten long jobs would go by with nothing noted.
+            $this->consumers->note($queueName);
         }
-        $this->consumers->note($client, $queueName);
+        $this->consumers->note($queueName);
 
         return count($messages);
     }
@@ -625,7 +630,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         return $pending === 0 ? null : ['pending' => $pending, 'deliveredSeq' => 0];
     }
 
-    private function primaryClient(): \Semitexa\Ledger\Application\Service\Nats\NatsClient
+    private function primaryClient(): NatsClient
     {
         $clusters = $this->clusters->getOrderedByPriority();
         if ($clusters === []) {

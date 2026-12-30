@@ -18,7 +18,9 @@ final class NatsQueueLostStreamTest extends TestCase
 {
     use RequiresNats;
 
-    private const STREAM = 'TEST_LOST_STREAM';
+    /** Of this run alone: two at once on one server took each other's stream away. */
+    private static string $stream;
+    private static string $prefix;
 
     private NatsClient $nats;
 
@@ -33,10 +35,17 @@ final class NatsQueueLostStreamTest extends TestCase
 
     private ?LoggerInterface $loggerBefore = null;
 
+    public static function setUpBeforeClass(): void
+    {
+        $run = bin2hex(random_bytes(4));
+        self::$stream = 'TEST_LOST_STREAM_' . strtoupper($run);
+        self::$prefix = "test.lost-stream-{$run}.";
+    }
+
     protected function setUp(): void
     {
         $this->nats = new NatsClient($this->primary());
-        $this->nats->deleteStream(self::STREAM);
+        $this->nats->deleteStream(self::$stream);
         $logger = (new \ReflectionProperty(StaticLoggerBridge::class, 'logger'))->getValue();
         $this->loggerBefore = $logger instanceof LoggerInterface ? $logger : null;
         $log = $this->createStub(LoggerInterface::class);
@@ -52,7 +61,7 @@ final class NatsQueueLostStreamTest extends TestCase
     protected function tearDown(): void
     {
         $this->loggerBefore === null ? StaticLoggerBridge::reset() : StaticLoggerBridge::set($this->loggerBefore);
-        $this->nats->deleteStream(self::STREAM);
+        $this->nats->deleteStream(self::$stream);
     }
 
     #[Test]
@@ -62,7 +71,7 @@ final class NatsQueueLostStreamTest extends TestCase
         $web->publish('mail', 'before');
         $took = [$this->batch($worker)];
 
-        $this->nats->deleteStream(self::STREAM);
+        $this->nats->deleteStream(self::$stream);
         $web->publish('mail', 'after');
         $took[] = $this->batch($worker);
         $took[] = $this->batch($worker);
@@ -79,7 +88,7 @@ final class NatsQueueLostStreamTest extends TestCase
         $web->publish('mail', 'before');
         $took = [$this->batch($worker)];
 
-        $this->nats->deleteStream(self::STREAM);
+        $this->nats->deleteStream(self::$stream);
         $took[] = $this->batch($worker);
         $took[] = $this->batch($worker);
         $began = microtime(true);
@@ -102,7 +111,7 @@ final class NatsQueueLostStreamTest extends TestCase
         $capital->publish('mail', 'mail 1');
         $took = [$this->batch($capital, 'Mail'), $this->batch($small, 'mail')];
 
-        $this->nats->deleteStream(self::STREAM);
+        $this->nats->deleteStream(self::$stream);
         $took[] = $this->batch($small, 'mail');
         $took[] = $this->batch($small, 'mail');
         $capital->publish('Mail', 'Mail 2');
@@ -116,7 +125,7 @@ final class NatsQueueLostStreamTest extends TestCase
         self::assertSame(['Mail: Mail 1', 'mail: mail 1', 'Mail: Mail 2', 'mail: mail 2'], $this->done);
         self::assertCount(2, $this->warned);
         self::assertStringContainsString('its consumer is another queue', $this->warned[1]);
-        self::assertStringContainsString('test.lost-stream.mail', $this->warned[1]);
+        self::assertStringContainsString(self::$prefix . 'mail', $this->warned[1]);
     }
 
     /** The other queue's worker tells of it as of any job that ends: the stream still holds it under that number. */
@@ -126,7 +135,7 @@ final class NatsQueueLostStreamTest extends TestCase
         [$capital, $small] = [$this->queue(), $this->queue()];
         $capital->publish('Mail', 'Mail 1');
         $this->batch($capital, 'Mail');
-        $this->nats->deleteStream(self::STREAM);
+        $this->nats->deleteStream(self::$stream);
         $this->batch($small, 'mail');
         $capital->publish('mail', 'fails four times');
         $deliveries = 0;
@@ -141,7 +150,7 @@ final class NatsQueueLostStreamTest extends TestCase
         self::assertSame(4, $deliveries);
         self::assertSame([0, 0], $took);
         self::assertSame(['Mail: Mail 1'], $this->done);
-        self::assertSame(['NATS queue job dropped after 5 attempts, the last one given to another queue\'s worker', 'test.lost-stream.mail', 1], $this->errors[4] ?? null, 'after its four failures');
+        self::assertSame(['NATS queue job dropped after 5 attempts, the last one given to another queue\'s worker', self::$prefix . 'mail', 1], $this->errors[4] ?? null, 'after its four failures');
     }
 
     /** Review, ledger#35: the mark named a letter by its number, and in the new stream that number is another letter's. */
@@ -150,7 +159,7 @@ final class NatsQueueLostStreamTest extends TestCase
     {
         $web = $this->queue();
         $web->publish('mail.failed', 'a letter');
-        $this->nats->deleteStream(self::STREAM);
+        $this->nats->deleteStream(self::$stream);
 
         $kept = true;
         try {
@@ -168,7 +177,7 @@ final class NatsQueueLostStreamTest extends TestCase
     {
         self::assertCount(1, $this->warned);
         self::assertStringStartsWith('["' . $queue . '","NATS queue: what it reads from is gone and is made again"', $this->warned[0]);
-        self::assertStringContainsString(self::STREAM, $this->warned[0]);
+        self::assertStringContainsString(self::$stream, $this->warned[0]);
     }
 
     private function batch(NatsTransport $worker, string $queue = 'mail'): int
@@ -183,7 +192,7 @@ final class NatsQueueLostStreamTest extends TestCase
         $clusters = new ClusterRegistry();
         $clusters->add($this->primary());
 
-        return new NatsTransport($clusters, retryDelaySeconds: 0.0, stream: self::STREAM, subjectPrefix: 'test.lost-stream.');
+        return new NatsTransport($clusters, retryDelaySeconds: 0.0, stream: self::$stream, subjectPrefix: self::$prefix);
     }
 
     private function primary(): ClusterConfig

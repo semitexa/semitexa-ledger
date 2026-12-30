@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Semitexa\Ledger\Application\Service\Queue;
 
+use Basis\Nats\Api;
+use Basis\Nats\Message\Payload;
 use Semitexa\Core\Log\StaticLoggerBridge;
 use Semitexa\Ledger\Application\Service\Nats\NatsClient;
 
@@ -16,9 +18,14 @@ use Semitexa\Ledger\Application\Service\Nats\NatsClient;
  * finished after it are not told from those that are not, so they run again: a job is not lost for it.
  *
  * In the stream and nowhere else: a stream made again counts from 1, and what was said of the old one is gone with it.
+ * It may be made again between any two questions asked here, so a note says of which one it is, and what a new consumer
+ * starts from is a time.
  */
 final class QueuePosition
 {
+    /** Before the name of the queue, after the prefix of the jobs: no queue may have a name that begins so. */
+    private const NAMESPACE = '$position.';
+
     /** Seconds between two notes of one worker on one queue: the jobs of as many may run again. */
     private const INTERVAL = 10.0;
 
@@ -35,6 +42,9 @@ final class QueuePosition
     /** @var array<string, float> by queue: when it notes next */
     private array $next = [];
 
+    /** @var array<string, string> by queue: which stream the above is of */
+    private array $madeAt = [];
+
     public function __construct(
         private readonly string $stream,
         private readonly string $subjectPrefix,
@@ -48,7 +58,15 @@ final class QueuePosition
     /** What this worker knew of the queue is of a consumer that is gone. */
     public function forget(string $queueName): void
     {
-        unset($this->finished[$queueName], $this->noted[$queueName], $this->next[$queueName]);
+        unset($this->finished[$queueName], $this->noted[$queueName], $this->next[$queueName], $this->madeAt[$queueName]);
+    }
+
+    /** Or a note would run as a job, and a job be read as a note. */
+    public static function refuseItsOwnName(string $queueName): void
+    {
+        if (str_starts_with($queueName, self::NAMESPACE)) {
+            throw new \InvalidArgumentException("No queue can be called '{$queueName}': under '" . self::NAMESPACE . "' the stream keeps how far each queue has been worked off.");
+        }
     }
 
     /** Note how far the consumer has come, if this worker finished something since and it is time. A worker that stops does not wait. */
@@ -61,14 +79,26 @@ final class QueuePosition
         $this->next[$queueName] = $now + self::INTERVAL;
 
         try {
-            $floor = $client->consumerState($this->stream, $consumerName)['ackFloor'] ?? 0;
+            // Asked before the floor: of a stream made again in between, the note bears the name of the one before, and nobody goes by it.
+            $madeAt = $this->madeAt($client);
+            if ($madeAt !== ($this->madeAt[$queueName] ?? $madeAt)) {
+                // Its numbers begin anew, and which one of them this worker finished is not known.
+                $this->noted[$queueName] = 0;
+                $this->finished[$queueName] = 1;
+            }
+            $this->madeAt[$queueName] = $madeAt;
+            $floor = $this->floor($client, $queueName, $consumerName);
             while ($atOnce && $floor < $this->finished[$queueName] && hrtime(true) / 1e9 < $now + self::PATIENCE_AT_THE_END) {
                 usleep(20_000);
-                $floor = $client->consumerState($this->stream, $consumerName)['ackFloor'] ?? 0;
+                $floor = $this->floor($client, $queueName, $consumerName);
             }
             if ($floor > ($this->noted[$queueName] ?? 0)) {
                 // Two workers that note the same: the stream keeps one.
-                $client->jetStreamPublish($this->subject($queueName), (string) $floor, ['Nats-Msg-Id' => "position-{$queueName}-{$floor}"]);
+                $client->jetStreamPublish(
+                    $this->subject($queueName),
+                    json_encode(['after' => $floor, 'stream' => $madeAt], \JSON_THROW_ON_ERROR),
+                    ['Nats-Msg-Id' => "position-{$queueName}-{$floor}-{$madeAt}"],
+                );
                 $this->noted[$queueName] = $floor;
             }
             if ($floor >= $this->finished[$queueName]) {
@@ -82,13 +112,23 @@ final class QueuePosition
         }
     }
 
-    /** The last job known to be finished with every one before it; 0 when nothing says so. */
-    public function known(NatsClient $client, string $queueName): int
+    /**
+     * The last job known to be finished with every one before it, and when the first message after it was stored; null
+     * when nothing says so.
+     *
+     * @return array{after: int, since: string}|null
+     */
+    public function known(NatsClient $client, string $queueName): ?array
     {
-        $note = $client->streamMessage($this->stream, 0, lastBySubject: $this->subject($queueName));
+        $note = json_decode($client->streamMessage($this->stream, 0, lastBySubject: $this->subject($queueName))['data'] ?? '', true);
+        if (!is_array($note) || !is_int($note['after'] ?? null) || $note['after'] < 1) {
+            return null;
+        }
+        // The note itself is after that job, so there is one.
+        $next = $client->streamMessage($this->stream, $note['after'] + 1, '>');
 
-        // A note is stored after the job it names. One that names a later job was written of a stream that was made again meanwhile.
-        return $note !== null && ctype_digit($note['data']) && (int) $note['data'] < $note['seq'] ? (int) $note['data'] : 0;
+        // Asked last: the stream the note is of is still there, so both messages were read from that one.
+        return $next !== null && $this->madeAt($client) === ($note['stream'] ?? null) ? ['after' => $note['after'], 'since' => $next['time']] : null;
     }
 
     /** What the log says of a consumer that was made: how many jobs it goes over, and what is not known of them. */
@@ -103,8 +143,25 @@ final class QueuePosition
         }
     }
 
+    /** When the stream was made, as the server writes it: one made again under its name has another. */
+    public function madeAt(NatsClient $client): string
+    {
+        $info = $client->jetStream(fn (Api $api): mixed => $api->getStream($this->stream)->info());
+        $madeAt = $info instanceof Payload ? $info->getValue('created') : null;
+
+        return is_string($madeAt) ? $madeAt : throw new \RuntimeException("NATS did not say when the stream '{$this->stream}' was made.");
+    }
+
+    /** 0 of a consumer that is gone, or is another queue's by now: how far that one came says nothing of this queue. */
+    private function floor(NatsClient $client, string $queueName, string $consumerName): int
+    {
+        $state = $client->consumerState($this->stream, $consumerName);
+
+        return ($state['filterSubject'] ?? null) === $this->subjectPrefix . $queueName ? $state['ackFloor'] : 0;
+    }
+
     private function subject(string $queueName): string
     {
-        return $this->subjectPrefix . $queueName . '.position';
+        return $this->subjectPrefix . self::NAMESPACE . $queueName;
     }
 }

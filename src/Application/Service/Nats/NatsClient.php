@@ -470,7 +470,8 @@ final class NatsClient
      * created one name at once ended on one consumer again. CONSUMER.CREATE
      * with action=create refuses instead (10148) and leaves it as it was.
      *
-     * @param int $startSequence the first message of the stream it may deliver
+     * @param string|null $startTime the messages stored since then, and every one without it. A time and not a number:
+     *        a stream made again meanwhile counts from 1, and all it holds is later than any message of the one before.
      */
     public function createPullConsumerIfAbsent(
         string $streamName,
@@ -478,7 +479,7 @@ final class NatsClient
         string $filterSubject,
         float $ackWaitSeconds,
         int $maxDeliver,
-        int $startSequence = 1,
+        ?string $startTime = null,
     ): bool {
         $this->reconnectingOnFailure(fn (): ?object => $this->client()->api("CONSUMER.CREATE.{$streamName}.{$consumerName}", [
             'stream_name' => $streamName,
@@ -489,7 +490,7 @@ final class NatsClient
                 'replay_policy'  => 'instant',
                 'ack_wait'       => (int) ($ackWaitSeconds * 1_000_000_000),
                 'max_deliver'    => $maxDeliver,
-            ] + ($startSequence > 1 ? ['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => $startSequence] : ['deliver_policy' => 'all']),
+            ] + ($startTime !== null ? ['deliver_policy' => 'by_start_time', 'opt_start_time' => $startTime] : ['deliver_policy' => 'all']),
             'action'      => 'create',
         ]), [self::CONSUMER_EXISTS]);
 

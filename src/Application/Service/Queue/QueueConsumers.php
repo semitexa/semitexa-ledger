@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Semitexa\Ledger\Application\Service\Queue;
 
 use Semitexa\Core\Log\StaticLoggerBridge;
+use Semitexa\Ledger\Application\Service\Nats\ClusterRegistry;
 use Semitexa\Ledger\Application\Service\Nats\NatsClient;
 
 /** Which durable consumer each queue is read through, as one worker knows it. */
@@ -15,7 +16,11 @@ final class QueueConsumers
 
     private readonly QueuePosition $position;
 
+    /** A connection for notes alone: one that is not answered is hung up, and the acks of the batch's other jobs went with it. */
+    private ?NatsClient $notes = null;
+
     public function __construct(
+        private readonly ClusterRegistry $clusters,
         private readonly string $stream,
         string $subjectPrefix,
         private readonly float $ackWaitSeconds,
@@ -31,10 +36,11 @@ final class QueueConsumers
     }
 
     /** Now and then, and when the worker stops: keep how far the queue has been worked off, for a consumer made again. */
-    public function note(NatsClient $client, string $queueName, bool $atOnce = false): void
+    public function note(string $queueName, bool $atOnce = false): void
     {
         if (isset($this->names[$queueName])) {
-            $this->position->note($client, $queueName, $this->names[$queueName], $atOnce);
+            $this->notes ??= new NatsClient($this->clusters->getOrderedByPriority()[0]['config']);
+            $this->position->note($this->notes, $queueName, $this->names[$queueName], $atOnce);
         }
     }
 
@@ -70,10 +76,10 @@ final class QueueConsumers
             $state = $client->consumerState($this->stream, $candidate);
             if ($state === null) {
                 $known = $this->position->known($client, $queueName);
-                if (!$client->createPullConsumerIfAbsent($this->stream, $candidate, $subject, $this->ackWaitSeconds, $this->maxDeliver, $known + 1)) {
+                if (!$client->createPullConsumerIfAbsent($this->stream, $candidate, $subject, $this->ackWaitSeconds, $this->maxDeliver, $known['since'] ?? null)) {
                     continue;
                 }
-                $this->position->tell($client, $queueName, $candidate, $known);
+                $this->position->tell($client, $queueName, $candidate, $known['after'] ?? 0);
             } elseif ($state['filterSubject'] !== $subject) {
                 continue;
             } else {
