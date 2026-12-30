@@ -226,15 +226,18 @@ final class NatsQueuePositionTest extends TestCase
     #[TestWith(['{"after":1}'])]
     #[TestWith(['{"after":0,"stream":"%s"}'])]
     #[TestWith(['{"after":900,"stream":"%s"}'])]
+    #[TestWith(['{"after":3,"stream":"%s"}'])] // its own place, with a job after it
+    #[TestWith(['{"after":9223372036854775807,"stream":"%s"}'])]
     #[TestWith(['1'])]
     #[TestWith([''])]
     public function a_note_that_cannot_be_true_is_not_believed(string $note): void
     {
         $this->publish('mail', 'one', 'two');
         $this->nats->jetStreamPublish(self::$prefix . '$position.mail', sprintf($note, (new QueuePosition(self::$stream, self::$prefix))->madeAt($this->nats)));
+        $this->publish('mail', 'three');
         $this->batch($this->queue());
 
-        self::assertSame(['one', 'two'], $this->done);
+        self::assertSame(['one', 'two', 'three'], $this->done);
     }
 
     /** The place is read and the consumer made in two requests: of a stream made again in between not one job is passed over. */

@@ -120,11 +120,13 @@ final class QueuePosition
      */
     public function known(NatsClient $client, string $queueName): ?array
     {
-        $note = json_decode($client->streamMessage($this->stream, 0, lastBySubject: $this->subject($queueName))['data'] ?? '', true);
-        if (!is_array($note) || !is_int($note['after'] ?? null) || $note['after'] < 1) {
+        $message = $client->streamMessage($this->stream, 0, lastBySubject: $this->subject($queueName));
+        $note = json_decode($message['data'] ?? '', true);
+        // Written after the job it names: one that names itself or a later one was not written by a worker.
+        if ($message === null || !is_array($note) || !is_int($note['after'] ?? null) || $note['after'] < 1 || $note['after'] >= $message['seq']) {
             return null;
         }
-        // The note itself is after that job, so there is one.
+        // So there is one after that job: the note itself, if no other.
         $next = $client->streamMessage($this->stream, $note['after'] + 1, '>');
 
         // Asked last: the stream the note is of is still there, so both messages were read from that one.
