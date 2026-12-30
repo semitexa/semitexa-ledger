@@ -30,7 +30,6 @@ final class NatsClientInAWorkerTest extends TestCase
 {
     use RequiresNats;
 
-    private const STREAM = 'TEST_IN_A_WORKER';
 
     private string $url;
 
@@ -45,14 +44,14 @@ final class NatsClientInAWorkerTest extends TestCase
         $told = $stored = [];
         $this->inAWorker(function () use (&$told, &$stored): void {
             $client = $this->client();
-            $client->deleteStream(self::STREAM);
-            $client->ensureStream(self::STREAM, ['subjects' => ['test.in-a-worker.>'], 'storage' => 'memory']);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
+            $client->ensureStream(self::ofThisRun('TEST_IN_A_WORKER'), ['subjects' => [self::ofThisRun('test.in-a-worker') . '.>'], 'storage' => 'memory']);
             $all = new WaitGroup();
             foreach (range(1, 20) as $number) {
                 $all->add();
                 Coroutine::create(static function () use ($client, $all, $number, &$told): void {
                     try {
-                        $told[$number] = $client->jetStreamPublish('test.in-a-worker.many', "event {$number}");
+                        $told[$number] = $client->jetStreamPublish(self::ofThisRun('test.in-a-worker') . '.many', "event {$number}");
                     } catch (\Throwable $e) {
                         $told[$number] = $e->getMessage();
                     }
@@ -61,9 +60,9 @@ final class NatsClientInAWorkerTest extends TestCase
             }
             $all->wait(10.0);
             foreach ($told as $number => $sequence) {
-                $stored[$number] = is_int($sequence) ? $client->streamMessage(self::STREAM, $sequence)['data'] ?? null : $sequence;
+                $stored[$number] = is_int($sequence) ? $client->streamMessage(self::ofThisRun('TEST_IN_A_WORKER'), $sequence)['data'] ?? null : $sequence;
             }
-            $client->deleteStream(self::STREAM);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
         });
 
         ksort($stored);
@@ -80,7 +79,7 @@ final class NatsClientInAWorkerTest extends TestCase
             $over = new Channel(1);
             Coroutine::create(function () use ($over): void {
                 $answers = $this->client();
-                $answers->subscribe('test.in-a-worker-slow', static function (): string {
+                $answers->subscribe(self::ofThisRun('test.in-a-worker') . '-slow', static function (): string {
                     Coroutine::sleep(2.0);
 
                     return '{"seq":7}';
@@ -99,7 +98,7 @@ final class NatsClientInAWorkerTest extends TestCase
             });
             Coroutine::sleep(0.2);
             try {
-                $sequence = $this->client()->jetStreamPublish('test.in-a-worker-slow', 'x', timeoutSeconds: 4.0);
+                $sequence = $this->client()->jetStreamPublish(self::ofThisRun('test.in-a-worker') . '-slow', 'x', timeoutSeconds: 4.0);
             } finally {
                 $over->push(true);
             }
@@ -118,7 +117,7 @@ final class NatsClientInAWorkerTest extends TestCase
             $over = new Channel(1);
             Coroutine::create(function () use ($over): void {
                 $late = $this->client();
-                $late->subscribe('test.in-a-worker-late', static function (): string {
+                $late->subscribe(self::ofThisRun('test.in-a-worker') . '-late', static function (): string {
                     Coroutine::sleep(0.8);
 
                     return '{"seq":77}';
@@ -129,10 +128,10 @@ final class NatsClientInAWorkerTest extends TestCase
             });
             Coroutine::sleep(0.2);
             $client = $this->client();
-            $client->deleteStream(self::STREAM);
-            $client->ensureStream(self::STREAM, ['subjects' => ['test.in-a-worker.>'], 'storage' => 'memory']);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
+            $client->ensureStream(self::ofThisRun('TEST_IN_A_WORKER'), ['subjects' => [self::ofThisRun('test.in-a-worker') . '.>'], 'storage' => 'memory']);
             $all = new WaitGroup();
-            foreach (['late' => 'test.in-a-worker-late', 'meanwhile' => 'test.in-a-worker.one'] as $what => $subject) {
+            foreach (['late' => self::ofThisRun('test.in-a-worker') . '-late', 'meanwhile' => self::ofThisRun('test.in-a-worker') . '.one'] as $what => $subject) {
                 $all->add();
                 Coroutine::create(static function () use ($client, $all, $what, $subject, &$said, &$took): void {
                     $began = microtime(true);
@@ -147,13 +146,13 @@ final class NatsClientInAWorkerTest extends TestCase
             }
             $all->wait(8.0);
             Coroutine::sleep(0.5);
-            $said['afterwards'] = $client->jetStreamPublish('test.in-a-worker.one', 'x');
-            $client->deleteStream(self::STREAM);
+            $said['afterwards'] = $client->jetStreamPublish(self::ofThisRun('test.in-a-worker') . '.one', 'x');
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
             $over->push(true);
         });
 
         self::assertSame([
-            'late' => "RuntimeException: NATS request to 'test.in-a-worker-late' timed out after 0.5s",
+            'late' => "RuntimeException: NATS request to '" . self::ofThisRun('test.in-a-worker') . "-late' timed out after 0.5s",
             'meanwhile' => 1,
             'afterwards' => 2,
         ], $said);
@@ -168,8 +167,8 @@ final class NatsClientInAWorkerTest extends TestCase
             $over = new Channel(1);
             Coroutine::create(function () use ($over): void {
                 $answers = $this->client();
-                $answers->subscribe('test.in-a-worker-question', static function () use ($answers): string {
-                    $answers->publish('test.in-a-worker-news', 'first');
+                $answers->subscribe(self::ofThisRun('test.in-a-worker') . '-question', static function () use ($answers): string {
+                    $answers->publish(self::ofThisRun('test.in-a-worker') . '-news', 'first');
 
                     return '{"seq":5}';
                 });
@@ -179,12 +178,12 @@ final class NatsClientInAWorkerTest extends TestCase
             });
             Coroutine::sleep(0.2);
             $client = $this->client();
-            $client->subscribe('test.in-a-worker-news', static function (string $news) use (&$said): null {
+            $client->subscribe(self::ofThisRun('test.in-a-worker') . '-news', static function (string $news) use (&$said): null {
                 $said[] = $news;
 
                 return null;
             });
-            $said[] = $client->jetStreamPublish('test.in-a-worker-question', '?', timeoutSeconds: 2.0);
+            $said[] = $client->jetStreamPublish(self::ofThisRun('test.in-a-worker') . '-question', '?', timeoutSeconds: 2.0);
             $over->push(true);
         });
 
@@ -200,7 +199,7 @@ final class NatsClientInAWorkerTest extends TestCase
             $over = new Channel(1);
             Coroutine::create(function () use ($over): void {
                 $handler = $this->client();
-                $handler->subscribe('test.in-a-worker-command', static function (string $command): string {
+                $handler->subscribe(self::ofThisRun('test.in-a-worker') . '-command', static function (string $command): string {
                     Coroutine::sleep(1.0);
 
                     return "did {$command}";
@@ -211,24 +210,24 @@ final class NatsClientInAWorkerTest extends TestCase
             });
             Coroutine::sleep(0.2);
             $client = $this->client();
-            $client->deleteStream(self::STREAM);
-            $client->ensureStream(self::STREAM, ['subjects' => ['test.in-a-worker.>'], 'storage' => 'memory']);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
+            $client->ensureStream(self::ofThisRun('TEST_IN_A_WORKER'), ['subjects' => [self::ofThisRun('test.in-a-worker') . '.>'], 'storage' => 'memory']);
             $open = self::openSockets();
             $all = new WaitGroup();
             $all->add();
             Coroutine::create(static function () use ($client, $all, &$said): void {
-                $said['command'] = $client->request('test.in-a-worker-command', 'it', 3.0);
+                $said['command'] = $client->request(self::ofThisRun('test.in-a-worker') . '-command', 'it', 3.0);
                 $all->done();
             });
             Coroutine::sleep(0.1);
             $began = microtime(true);
-            $said['meanwhile'] = $client->jetStreamPublish('test.in-a-worker.one', 'x');
+            $said['meanwhile'] = $client->jetStreamPublish(self::ofThisRun('test.in-a-worker') . '.one', 'x');
             $took = microtime(true) - $began;
             $all->wait(5.0);
             // Swoole closes a socket on its next round.
             Coroutine::sleep(0.05);
             $said['left open'] = array_values(array_diff(self::openSockets(), $open));
-            $client->deleteStream(self::STREAM);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
             $over->push(true);
         });
 
@@ -263,9 +262,9 @@ final class NatsClientInAWorkerTest extends TestCase
         $this->inAWorker(function () use ($hangsUp, &$brought): void {
             $over = new Channel(1);
             $client = $this->client();
-            $client->deleteStream(self::STREAM);
-            $client->ensureStream(self::STREAM, ['subjects' => ['test.in-a-worker.>'], 'storage' => 'memory']);
-            $client->createPullConsumerIfAbsent(self::STREAM, 'one', 'test.in-a-worker.>', 30.0, 5);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
+            $client->ensureStream(self::ofThisRun('TEST_IN_A_WORKER'), ['subjects' => [self::ofThisRun('test.in-a-worker') . '.>'], 'storage' => 'memory']);
+            $client->createPullConsumerIfAbsent(self::ofThisRun('TEST_IN_A_WORKER'), 'one', self::ofThisRun('test.in-a-worker') . '.>', 30.0, 5);
             $door = $this->door(static function (mixed $came, mixed $nats) use ($over, $hangsUp): void {
                 self::passOn($came, $nats, $over, static fn (string $said): ?bool => match (true) {
                     str_contains($said, 'NATS/1.0 408') => false,
@@ -274,14 +273,14 @@ final class NatsClientInAWorkerTest extends TestCase
                 });
             });
             try {
-                $brought = (new NatsClient(new ClusterConfig(id: 'worker', url: $door)))->pullMessages(self::STREAM, 'one', waitSeconds: 0.1);
+                $brought = (new NatsClient(new ClusterConfig(id: 'worker', url: $door)))->pullMessages(self::ofThisRun('TEST_IN_A_WORKER'), 'one', waitSeconds: 0.1);
             } catch (ConsumerGoneException) {
                 $brought = 'it is gone';
             } catch (\Throwable) {
                 $brought = 'the connection failed';
             }
             $over->push(true);
-            $client->deleteStream(self::STREAM);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
         });
 
         self::assertSame($brings, $brought);
@@ -328,11 +327,11 @@ final class NatsClientInAWorkerTest extends TestCase
         $said = [];
         $this->inAWorker(function () use (&$said): void {
             $client = $this->client();
-            $client->deleteStream(self::STREAM);
-            $client->ensureStream(self::STREAM, ['subjects' => ['test.in-a-worker.>'], 'storage' => 'memory']);
-            $client->createPullConsumerIfAbsent(self::STREAM, 'one', 'test.in-a-worker.>', 30.0, 5);
-            $client->jetStreamPublish('test.in-a-worker.job', 'x');
-            $message = $client->pullMessages(self::STREAM, 'one')[0];
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
+            $client->ensureStream(self::ofThisRun('TEST_IN_A_WORKER'), ['subjects' => [self::ofThisRun('test.in-a-worker') . '.>'], 'storage' => 'memory']);
+            $client->createPullConsumerIfAbsent(self::ofThisRun('TEST_IN_A_WORKER'), 'one', self::ofThisRun('test.in-a-worker') . '.>', 30.0, 5);
+            $client->jetStreamPublish(self::ofThisRun('test.in-a-worker') . '.job', 'x');
+            $message = $client->pullMessages(self::ofThisRun('TEST_IN_A_WORKER'), 'one')[0];
             $turn = (new \ReflectionProperty(NatsClient::class, 'turn'))->getValue($client);
             assert($turn instanceof ConnectionTurn);
             $wait = new \ReflectionProperty(ConnectionTurn::class, 'waitSeconds');
@@ -347,14 +346,14 @@ final class NatsClientInAWorkerTest extends TestCase
             }
             $said['JetStream'] = $client->hasJetStream();
             $wait->setValue($turn, 5.0);
-            $said['still to come'] = $client->pendingAcks(self::STREAM, 'one');
+            $said['still to come'] = $client->pendingAcks(self::ofThisRun('TEST_IN_A_WORKER'), 'one');
             $message->ack();
             // The server says nothing to an ack, and counts it when it gets to it.
             $until = microtime(true) + 3.0;
-            while (($said['settled'] = $client->pendingAcks(self::STREAM, 'one')) !== 0 && microtime(true) < $until) {
+            while (($said['settled'] = $client->pendingAcks(self::ofThisRun('TEST_IN_A_WORKER'), 'one')) !== 0 && microtime(true) < $until) {
                 Coroutine::sleep(0.02);
             }
-            $client->deleteStream(self::STREAM);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
         });
 
         self::assertSame(['ack' => ConnectionBusyException::class, 'nak' => ConnectionBusyException::class, 'JetStream' => false, 'still to come' => 1, 'settled' => 0], $said);
@@ -367,12 +366,12 @@ final class NatsClientInAWorkerTest extends TestCase
         $said = [];
         $this->inAWorker(function () use (&$said): void {
             $client = $this->client();
-            $client->deleteStream(self::STREAM);
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
             // As a queue was made before it had an age.
-            $client->ensureStream(self::STREAM, ['subjects' => ['test.in-a-worker.>']]);
+            $client->ensureStream(self::ofThisRun('TEST_IN_A_WORKER'), ['subjects' => [self::ofThisRun('test.in-a-worker') . '.>']]);
             $clusters = new ClusterRegistry();
             $clusters->add(new ClusterConfig(id: 'worker', url: $this->url));
-            $queue = new NatsTransport($clusters, stream: self::STREAM, subjectPrefix: 'test.in-a-worker.');
+            $queue = new NatsTransport($clusters, stream: self::ofThisRun('TEST_IN_A_WORKER'), subjectPrefix: self::ofThisRun('test.in-a-worker') . '.');
             $turn = (new \ReflectionProperty(NatsClient::class, 'turn'))->getValue($clusters->getOrderedByPriority()[0]['client']);
             assert($turn instanceof ConnectionTurn);
             (new \ReflectionProperty(ConnectionTurn::class, 'waitSeconds'))->setValue($turn, 0.2);
@@ -393,8 +392,8 @@ final class NatsClientInAWorkerTest extends TestCase
             Coroutine::sleep(0.5);
             $queue->publish('mail', '{}');
             $age = NatsTransport::maxAgeNanoSeconds(Environment::getEnvValue('NATS_QUEUE_MAX_AGE_DAYS'));
-            $said[] = StreamMaxAge::ensure($client, self::STREAM, $age) ? 'it had no age' : 'it has its age';
-            $client->deleteStream(self::STREAM);
+            $said[] = StreamMaxAge::ensure($client, self::ofThisRun('TEST_IN_A_WORKER'), $age) ? 'it had no age' : 'it has its age';
+            $client->deleteStream(self::ofThisRun('TEST_IN_A_WORKER'));
         });
 
         self::assertSame([ConnectionBusyException::class, 'it has its age'], $said);

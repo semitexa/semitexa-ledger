@@ -15,4 +15,13 @@ trait RequiresNats
 
         return $nats->url ?? self::markTestSkipped('No reachable NATS with JetStream (tried ' . implode(', ', $nats->tried) . '); set LEDGER_TEST_NATS_URL.');
     }
+
+    /** A stream or a subject of this class in this run alone: two runs at once on one server took each other's away. */
+    private static function ofThisRun(string $name): string
+    {
+        static $run = null;
+        $run ??= bin2hex(random_bytes(4));
+
+        return "{$name}-{$run}";
+    }
 }
