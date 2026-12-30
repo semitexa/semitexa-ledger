@@ -73,7 +73,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
     ) {
         $this->stream = self::streamName($stream ?? Environment::getEnvValue('NATS_QUEUE_STREAM'));
         $this->subjectPrefix = self::subjectPrefix($subjectPrefix ?? Environment::getEnvValue('NATS_QUEUE_SUBJECT_PREFIX'));
-        $this->consumers = new QueueConsumers($this->stream, $ackWaitSeconds, self::MAX_DELIVER);
+        $this->consumers = new QueueConsumers($this->stream, $this->subjectPrefix, $ackWaitSeconds, self::MAX_DELIVER);
     }
 
     /** A JetStream stream name: letters, digits, "_" and "-". Empty is the default. */
@@ -150,6 +150,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
                 sleep(1);
             }
         }
+        $this->consumers->note($this->primaryClient(), $queueName, atOnce: true);
     }
 
     /**
@@ -234,6 +235,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
 
             $this->handle($msg, $callback, $queueName);
         }
+        $this->consumers->note($client, $queueName);
 
         return count($messages);
     }
@@ -305,6 +307,7 @@ final class NatsTransport implements DelayedQueueTransportInterface, \Semitexa\C
         }
 
         $this->settle(static fn () => $msg->ack(), 'ack', $queueName);
+        $this->consumers->finished($queueName, $msg->streamSequence);
     }
 
     /**

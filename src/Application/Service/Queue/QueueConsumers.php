@@ -13,16 +13,36 @@ final class QueueConsumers
     /** @var array<string, string> consumer by queue */
     private array $names = [];
 
+    private readonly QueuePosition $position;
+
     public function __construct(
         private readonly string $stream,
+        string $subjectPrefix,
         private readonly float $ackWaitSeconds,
         private readonly int $maxDeliver,
-    ) {}
+    ) {
+        $this->position = new QueuePosition($stream, $subjectPrefix);
+    }
+
+    /** This worker finished a job of the queue. */
+    public function finished(string $queueName, int $sequence): void
+    {
+        $this->position->finished($queueName, $sequence);
+    }
+
+    /** Now and then, and when the worker stops: keep how far the queue has been worked off, for a consumer made again. */
+    public function note(NatsClient $client, string $queueName, bool $atOnce = false): void
+    {
+        if (isset($this->names[$queueName])) {
+            $this->position->note($client, $queueName, $this->names[$queueName], $atOnce);
+        }
+    }
 
     /** The queue's consumer is gone, or is another queue's now: the next {@see nameFor()} looks again. */
     public function forget(string $queueName): void
     {
         unset($this->names[$queueName]);
+        $this->position->forget($queueName);
     }
 
     /**
@@ -36,9 +56,9 @@ final class QueueConsumers
      * two queues' workers that reach it at once cannot share it.
      *
      * The choice holds as long as the consumers do: delete the one under the
-     * mapped name, and the next queue to start takes it from the stream's
-     * first message, while the queue that had it moves to its own name and
-     * starts there too. Both then run their jobs again.
+     * mapped name, and the next queue to start takes it, while the queue that
+     * had it moves to its own name. Either goes on after the last job it is
+     * known to have finished ({@see QueuePosition}).
      */
     public function nameFor(NatsClient $client, string $queueName, string $subject): string
     {
@@ -49,9 +69,11 @@ final class QueueConsumers
         foreach ([NatsTransport::consumerName($queueName), NatsTransport::ownConsumerName($queueName)] as $candidate) {
             $state = $client->consumerState($this->stream, $candidate);
             if ($state === null) {
-                if (!$client->createPullConsumerIfAbsent($this->stream, $candidate, $subject, $this->ackWaitSeconds, $this->maxDeliver)) {
+                $known = $this->position->known($client, $queueName);
+                if (!$client->createPullConsumerIfAbsent($this->stream, $candidate, $subject, $this->ackWaitSeconds, $this->maxDeliver, $known + 1)) {
                     continue;
                 }
+                $this->position->tell($client, $queueName, $candidate, $known);
             } elseif ($state['filterSubject'] !== $subject) {
                 continue;
             } else {

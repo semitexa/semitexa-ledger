@@ -5,6 +5,17 @@ Changes to `semitexa/ledger` that a consuming application can notice. Sections a
 next release tag. This file is machine-read by `update:changelog` and the OS
 "What's new" surface — keep entries short and operator-facing.
 
+## Unreleased
+
+### Fixed
+- NATS queue: when only the consumer of a queue was deleted and its stream
+  stayed, the consumer made again ran every job the stream keeps (14 days of
+  them) once more. A worker now notes in the stream, on `<queue>.position`, how
+  far the queue has been worked off, every ten seconds and when it stops, and a
+  consumer that is made goes on from there. The log says after which job, and
+  how many come after it: those of them that were finished since the note run
+  again.
+
 ## 2026.12.28.2123 — 2026-12-28
 
 ### Fixed

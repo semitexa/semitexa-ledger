@@ -469,6 +469,8 @@ final class NatsClient
      * subject and answers ok (measured on NATS 2.12). Two queues whose workers
      * created one name at once ended on one consumer again. CONSUMER.CREATE
      * with action=create refuses instead (10148) and leaves it as it was.
+     *
+     * @param int $startSequence the first message of the stream it may deliver
      */
     public function createPullConsumerIfAbsent(
         string $streamName,
@@ -476,6 +478,7 @@ final class NatsClient
         string $filterSubject,
         float $ackWaitSeconds,
         int $maxDeliver,
+        int $startSequence = 1,
     ): bool {
         $this->reconnectingOnFailure(fn (): ?object => $this->client()->api("CONSUMER.CREATE.{$streamName}.{$consumerName}", [
             'stream_name' => $streamName,
@@ -483,11 +486,10 @@ final class NatsClient
                 'durable_name'   => $consumerName,
                 'filter_subject' => $filterSubject,
                 'ack_policy'     => 'explicit',
-                'deliver_policy' => 'all',
                 'replay_policy'  => 'instant',
                 'ack_wait'       => (int) ($ackWaitSeconds * 1_000_000_000),
                 'max_deliver'    => $maxDeliver,
-            ],
+            ] + ($startSequence > 1 ? ['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => $startSequence] : ['deliver_policy' => 'all']),
             'action'      => 'create',
         ]), [self::CONSUMER_EXISTS]);
 
