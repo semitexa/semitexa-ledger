@@ -436,9 +436,10 @@ final class NatsClient
     /**
      * What a durable consumer reads and how far it got: its filter subject and
      * the stream sequence of the last message acknowledged with every one
-     * before it (0 when none was). Null when there is no such consumer.
+     * before it (0 when none was), with what its maker wrote on it. Null when
+     * there is no such consumer.
      *
-     * @return array{filterSubject: string, ackFloor: int}|null
+     * @return array{filterSubject: string, ackFloor: int, description: string}|null
      */
     public function consumerState(string $streamName, string $consumerName): ?array
     {
@@ -452,10 +453,12 @@ final class NatsClient
             return null;
         }
         $filter = $info->getValue('config.filter_subject');
+        $description = $info->getValue('config.description');
 
         return [
             'filterSubject' => is_string($filter) ? $filter : '',
             'ackFloor'      => self::apiInt($info, 'ack_floor.stream_seq'),
+            'description'   => is_string($description) ? $description : '',
         ];
     }
 
@@ -470,8 +473,11 @@ final class NatsClient
      * created one name at once ended on one consumer again. CONSUMER.CREATE
      * with action=create refuses instead (10148) and leaves it as it was.
      *
-     * @param string|null $startTime the messages stored since then, and every one without it. A time and not a number:
-     *        a stream made again meanwhile counts from 1, and all it holds is later than any message of the one before.
+     * @param string|null $startTime the messages stored since then, and every one without it. The server looks the time
+     *        up among its messages, and finds a later one than it should where its clock was set back between two.
+     * @param int|null $startSequence this message and all after it, whatever $startTime says. Right in the stream it
+     *        was read from alone: one made again counts from 1, so its caller asks afterwards which one it got.
+     * @param string $description what is written on the consumer made: {@see consumerState()} gives it back
      */
     public function createPullConsumerIfAbsent(
         string $streamName,
@@ -480,7 +486,14 @@ final class NatsClient
         float $ackWaitSeconds,
         int $maxDeliver,
         ?string $startTime = null,
+        ?int $startSequence = null,
+        string $description = '',
     ): bool {
+        $start = match (true) {
+            $startSequence !== null => ['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => $startSequence],
+            $startTime !== null     => ['deliver_policy' => 'by_start_time', 'opt_start_time' => $startTime],
+            default                 => ['deliver_policy' => 'all'],
+        };
         $this->reconnectingOnFailure(fn (): ?object => $this->client()->api("CONSUMER.CREATE.{$streamName}.{$consumerName}", [
             'stream_name' => $streamName,
             'config'      => [
@@ -490,22 +503,22 @@ final class NatsClient
                 'replay_policy'  => 'instant',
                 'ack_wait'       => (int) ($ackWaitSeconds * 1_000_000_000),
                 'max_deliver'    => $maxDeliver,
-            ] + ($startTime !== null ? ['deliver_policy' => 'by_start_time', 'opt_start_time' => $startTime] : ['deliver_policy' => 'all']),
+                'description'    => $description,
+            ] + $start,
             'action'      => 'create',
         ]), [self::CONSUMER_EXISTS]);
 
         return ($this->consumerState($streamName, $consumerName)['filterSubject'] ?? null) === $filterSubject;
     }
 
-    /** Remove a durable consumer. Test and operator cleanup. */
+    /** Remove a durable consumer, if there is one. */
     public function deleteConsumer(string $streamName, string $consumerName): void
     {
-        $this->reconnectingOnFailure(function () use ($streamName, $consumerName): void {
-            $consumer = $this->client()->getApi()->getStream($streamName)->getConsumer($consumerName);
-            if ($consumer->exists()) {
-                $consumer->delete();
-            }
-        });
+        // Not asked first whether it exists: the library answers from what this client saw, and another may have made it.
+        $this->reconnectingOnFailure(
+            fn (): object => $this->client()->getApi()->getStream($streamName)->getConsumer($consumerName)->delete(),
+            [self::CONSUMER_NOT_FOUND, self::STREAM_NOT_FOUND],
+        );
     }
 
     /**
